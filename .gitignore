@@ -1,0 +1,11 @@
+﻿client_secret.json
+token.json
+yupoo_profile/
+sneakernews_chrome_profile/
+sneakernews_chromium_profile/
+temp_images/
+*.json
+.venv/
+__pycache__/
+*.pyc
+yupoo_runner_BACKUP.py
