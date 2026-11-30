@@ -1,0 +1,281 @@
+{
+ "__typename": "Tweet",
+ "favorite_count": 576,
+ "lang": "en",
+ "possibly_sensitive": false,
+ "created_at": "2026-11-08T00:25:54.000Z",
+ "display_text_range": [
+  0,
+  46
+ ],
+ "entities": {
+  "media": [
+   {
+    "display_url": "pic.x.com/ZpWiohQQlS",
+    "expanded_url": "https://x.com/houseofheat/status/2119224861419811189/photo/1",
+    "indices": [
+     47,
+     70
+    ],
+    "url": "https://t.co/ZpWiohQQlS"
+   }
+  ]
+ },
+ "id_str": "2119224861419811189",
+ "text": "Would you cop? Air Jordan 11 \"Shadow\" Concept° https://t.co/ZpWiohQQlS",
+ "user": {
+  "id_str": "719831219123417089",
+  "name": "House of Heat°",
+  "screen_name": "houseofheat",
+  "is_blue_verified": true,
+  "profile_image_shape": "Circle",
+  "verified": false,
+  "profile_image_url_https": "https://pbs.twimg.com/profile_images/1644810059648729089/azU0Dsmz_normal.jpg"
+ },
+ "edit_control": {
+  "edit_tweet_ids": [
+   "2119224861419811189"
+  ],
+  "editable_until_msecs": "1794101154000",
+  "edits_remaining": "5",
+  "is_edit_eligible": true
+ },
+ "mediaDetails": [
+  {
+   "display_url": "pic.x.com/ZpWiohQQlS",
+   "expanded_url": "https://x.com/houseofheat/status/2119224861419811189/photo/1",
+   "ext_media_availability": {
+    "status": "Available"
+   },
+   "indices": [
+    47,
+    70
+   ],
+   "media_url_https": "https://pbs.twimg.com/media/HWj_wWEWAAAc8ds.jpg",
+   "original_info": {
+    "focus_rects": [
+     {
+      "h": 717,
+      "w": 1280,
+      "x": 0,
+      "y": 722
+     },
+     {
+      "h": 1280,
+      "w": 1280,
+      "x": 0,
+      "y": 320
+     },
+     {
+      "h": 1459,
+      "w": 1280,
+      "x": 0,
+      "y": 141
+     },
+     {
+      "h": 1600,
+      "w": 800,
+      "x": 200,
+      "y": 0
+     },
+     {
+      "h": 1600,
+      "w": 1280,
+      "x": 0,
+      "y": 0
+     }
+    ],
+    "height": 1600,
+    "width": 1280
+   },
+   "sizes": {
+    "large": {
+     "h": 1600,
+     "resize": "fit",
+     "w": 1280
+    },
+    "medium": {
+     "h": 1200,
+     "resize": "fit",
+     "w": 960
+    },
+    "small": {
+     "h": 680,
+     "resize": "fit",
+     "w": 544
+    },
+    "thumb": {
+     "h": 150,
+     "resize": "crop",
+     "w": 150
+    }
+   },
+   "type": "photo",
+   "url": "https://t.co/ZpWiohQQlS"
+  },
+  {
+   "display_url": "pic.x.com/ZpWiohQQlS",
+   "expanded_url": "https://x.com/houseofheat/status/2119224861419811189/photo/2",
+   "ext_media_availability": {
+    "status": "Available"
+   },
+   "indices": [
+    47,
+    70
+   ],
+   "media_url_https": "https://pbs.twimg.com/media/HWj_xVuXwAAzO2u.jpg",
+   "original_info": {
+    "focus_rects": [
+     {
+      "h": 717,
+      "w": 1280,
+      "x": 0,
+      "y": 2
+     },
+     {
+      "h": 1280,
+      "w": 1280,
+      "x": 0,
+      "y": 0
+     },
+     {
+      "h": 1459,
+      "w": 1280,
+      "x": 0,
+      "y": 0
+     },
+     {
+      "h": 1600,
+      "w": 800,
+      "x": 440,
+      "y": 0
+     },
+     {
+      "h": 1600,
+      "w": 1280,
+      "x": 0,
+      "y": 0
+     }
+    ],
+    "height": 1600,
+    "width": 1280
+   },
+   "sizes": {
+    "large": {
+     "h": 1600,
+     "resize": "fit",
+     "w": 1280
+    },
+    "medium": {
+     "h": 1200,
+     "resize": "fit",
+     "w": 960
+    },
+    "small": {
+     "h": 680,
+     "resize": "fit",
+     "w": 544
+    },
+    "thumb": {
+     "h": 150,
+     "resize": "crop",
+     "w": 150
+    }
+   },
+   "type": "photo",
+   "url": "https://t.co/ZpWiohQQlS"
+  }
+ ],
+ "photos": [
+  {
+   "backgroundColor": {
+    "red": 204,
+    "green": 214,
+    "blue": 221
+   },
+   "cropCandidates": [
+    {
+     "h": 717,
+     "w": 1280,
+     "x": 0,
+     "y": 722
+    },
+    {
+     "h": 1280,
+     "w": 1280,
+     "x": 0,
+     "y": 320
+    },
+    {
+     "h": 1459,
+     "w": 1280,
+     "x": 0,
+     "y": 141
+    },
+    {
+     "h": 1600,
+     "w": 800,
+     "x": 200,
+     "y": 0
+    },
+    {
+     "h": 1600,
+     "w": 1280,
+     "x": 0,
+     "y": 0
+    }
+   ],
+   "expandedUrl": "https://x.com/houseofheat/status/2119224861419811189/photo/1",
+   "url": "https://pbs.twimg.com/media/HWj_wWEWAAAc8ds.jpg",
+   "width": 1280,
+   "height": 1600
+  },
+  {
+   "backgroundColor": {
+    "red": 204,
+    "green": 214,
+    "blue": 221
+   },
+   "cropCandidates": [
+    {
+     "h": 717,
+     "w": 1280,
+     "x": 0,
+     "y": 2
+    },
+    {
+     "h": 1280,
+     "w": 1280,
+     "x": 0,
+     "y": 0
+    },
+    {
+     "h": 1459,
+     "w": 1280,
+     "x": 0,
+     "y": 0
+    },
+    {
+     "h": 1600,
+     "w": 800,
+     "x": 440,
+     "y": 0
+    },
+    {
+     "h": 1600,
+     "w": 1280,
+     "x": 0,
+     "y": 0
+    }
+   ],
+   "expandedUrl": "https://x.com/houseofheat/status/2119224861419811189/photo/2",
+   "url": "https://pbs.twimg.com/media/HWj_xVuXwAAzO2u.jpg",
+   "width": 1280,
+   "height": 1600
+  }
+ ],
+ "conversation_count": 15,
+ "news_action_type": "conversation",
+ "isEdited": false,
+ "isStaleEdit": false
+}
