@@ -802,6 +802,16 @@ def upload_drive(local_path: Path, filename: str) -> bool:
         media = MediaFileUpload(str(local_path), mimetype="image/jpeg", resumable=False)
 
         if file_id:
+            # Replace = permanent delete + create. In-place update keeps old revisions
+            # (uses storage) and makes Apps Script getBlob() fail with "INTERNAL".
+            # files.delete skips the trash.
+            try:
+                service.files().delete(fileId=file_id, supportsAllDrives=True).execute()
+                print(f"[Drive Deleted old permanently] {filename}")
+                file_id = None
+            except Exception as del_err:
+                print(f"[Drive delete WARN] {filename}: {del_err} -> in-place update")
+        if file_id:
             service.files().update(
                 fileId=file_id,
                 media_body=media,
@@ -1006,12 +1016,16 @@ def remember_image_cache(url: str, filename: str):
         for f in get_standard_filenames_for_url(url):
             if f not in filenames:
                 filenames.append(f)
-        cache[key] = {
+        # Keep extra fields (e.g. "policy" of the group-image flow); a cache hit
+        # calls this too and must not erase them.
+        new_entry = dict(entry)
+        new_entry.update({
             "url": url,
             "filenames": filenames,
             "primary": filenames[0] if filenames else filename,
             "updated_at": time.time(),
-        }
+        })
+        cache[key] = new_entry
         save_image_cache(cache)
         print(f"[IMAGE CACHE SAVE] {key} -> {filenames}")
     except Exception as e:
@@ -8063,6 +8077,1539 @@ def clear_profile():
     print("[SNEAKERNEWS PROFILE] Cleared")
 
 
+# ================= MULTI-COLOR GROUP IMAGE V7.0 (TANGMA + YUPOO GRID) =================
+# Rule for a product page / album that shows one model in several colours:
+#   1) If the page already has a composite photo (several colours in one shot) -> use it.
+#   2) Otherwise take ONE single full-product photo per colour (first one = usually
+#      the front view) and compose them into one grid: max 9 images, 3 cols x 3 rows.
+#   3) Close-ups, size charts, tags and packaging are never used.
+#   4) Only one colour found -> that single product photo is used as before.
+
+GROUP_GRID_MAX = 9
+GROUP_GRID_COLS = 3
+GROUP_GRID_CELL = 290
+GROUP_GRID_GAP = 10
+GROUP_SAME_COLOR_DE = 8.0       # Lab ΔE below this = same colour (navy vs black ≈ 15)
+GROUP_SAME_SHAPE_IOU = 0.72     # silhouette overlap needed to treat two shots as one item
+GROUP_POLICY_TAG = "group_v71_ai"  # bump = rebuild cached group images once
+
+TANGMA_HOST_TERMS = ("tangma2088.com",)
+TANGMA_MAX_IMAGES = 30
+
+
+def is_tangma_url(url: str) -> bool:
+    try:
+        host = urlparse(url).netloc.lower()
+        return any(t in host for t in TANGMA_HOST_TERMS)
+    except Exception:
+        return False
+
+
+def _grp_srgb_to_lab(r, g, b):
+    def lin(c):
+        c = c / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    rl, gl, bl = lin(r), lin(g), lin(b)
+    x = (rl * 0.4124 + gl * 0.3576 + bl * 0.1805) / 0.95047
+    y = rl * 0.2126 + gl * 0.7152 + bl * 0.0722
+    z = (rl * 0.0193 + gl * 0.1192 + bl * 0.9505) / 1.08883
+
+    def f(t):
+        return t ** (1.0 / 3.0) if t > 0.008856 else 7.787 * t + 16.0 / 116.0
+
+    fx, fy, fz = f(x), f(y), f(z)
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+
+
+def _grp_de(a, b) -> float:
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
+
+
+def _grp_kmeans(points, k: int, iters: int = 10):
+    pts = sorted(points, key=lambda p: p[0])
+    n = len(pts)
+    k = max(1, min(k, n))
+    centers = [pts[int((i + 0.5) * n / k)] for i in range(k)]
+    labels = [0] * n
+    for _ in range(iters):
+        sums = [[0.0, 0.0, 0.0, 0] for _ in range(k)]
+        for idx, p in enumerate(pts):
+            j = min(range(k), key=lambda c: _grp_de(p, centers[c]))
+            labels[idx] = j
+            s = sums[j]
+            s[0] += p[0]; s[1] += p[1]; s[2] += p[2]; s[3] += 1
+        centers = [
+            (s[0] / s[3], s[1] / s[3], s[2] / s[3]) if s[3] else centers[i]
+            for i, s in enumerate(sums)
+        ]
+    weights = [0] * k
+    for j in labels:
+        weights[j] += 1
+    return [(centers[i], weights[i] / float(n)) for i in range(k)]
+
+
+def analyze_group_photo(content: bytes) -> dict:
+    """
+    Classify one product photo as COMPOSITE / SINGLE / DETAIL and extract its
+    dominant colour (Lab), silhouette mask and product bounding box.
+    """
+    res = {"kind": "DETAIL", "reason": "unknown"}
+    try:
+        full = Image.open(io.BytesIO(content)).convert("RGB")
+        W, H = full.size
+        if W < 200 or H < 200:
+            res["reason"] = "too_small"
+            return res
+        img = full.copy()
+        img.thumbnail((160, 160), Image.LANCZOS)
+        w, h = img.size
+        px = img.load()
+
+        border = ([px[x, 0] for x in range(w)] + [px[x, h - 1] for x in range(w)] +
+                  [px[0, y] for y in range(h)] + [px[w - 1, y] for y in range(h)])
+        bg = tuple(sorted(c[i] for c in border)[len(border) // 2] for i in range(3))
+
+        def dist(c):
+            return abs(c[0] - bg[0]) + abs(c[1] - bg[1]) + abs(c[2] - bg[2])
+
+        bg_uniform = sum(1 for c in border if dist(c) < 40) / float(len(border))
+        mask = [[False] * w for _ in range(h)]
+        fg = []
+        for y in range(h):
+            for x in range(w):
+                if dist(px[x, y]) >= 48:
+                    mask[y][x] = True
+                    fg.append((x, y))
+
+        total = float(w * h)
+        fg_ratio = len(fg) / total
+        res.update({"bg_uniform": bg_uniform, "fg": fg_ratio, "size": (W, H)})
+        if fg_ratio < 0.03:
+            res["reason"] = "empty"
+            return res
+
+        minx = min(p[0] for p in fg); maxx = max(p[0] for p in fg)
+        miny = min(p[1] for p in fg); maxy = max(p[1] for p in fg)
+        bw = (maxx - minx + 1) / float(w)
+        bh = (maxy - miny + 1) / float(h)
+        bbox = bw * bh
+        mx, my = max(2, int(w * 0.03)), max(2, int(h * 0.03))
+        touch_l, touch_r = minx <= mx, maxx >= w - 1 - mx
+        touch_t, touch_b = miny <= my, maxy >= h - 1 - my
+        touches = int(touch_l) + int(touch_r) + int(touch_t) + int(touch_b)
+        density = fg_ratio / max(bbox, 1e-6)
+
+        # Dominant foreground colours (prints/logos under 15% are ignored).
+        step = max(1, len(fg) // 2500)
+        labs = [_grp_srgb_to_lab(*px[x, y]) for (x, y) in fg[::step]]
+        merged = []
+        for c, wgt in sorted(_grp_kmeans(labs, 5), key=lambda t: -t[1]):
+            for m in merged:
+                if _grp_de(c, m[0]) < 20:
+                    tot = m[1] + wgt
+                    m[0] = tuple((m[0][i] * m[1] + c[i] * wgt) / tot for i in range(3))
+                    m[1] = tot
+                    break
+            else:
+                merged.append([c, wgt])
+        merged.sort(key=lambda t: -t[1])
+        dominant = [m for m in merged if m[1] >= 0.15]
+
+        # Silhouette (24x24 inside the product bbox) for same-item checks.
+        sil = []
+        for sy in range(24):
+            yy = miny + int((sy + 0.5) * (maxy - miny + 1) / 24.0)
+            for sx in range(24):
+                xx = minx + int((sx + 0.5) * (maxx - minx + 1) / 24.0)
+                sil.append(mask[min(yy, h - 1)][min(xx, w - 1)])
+
+        sx_ = W / float(w)
+        sy_ = H / float(h)
+        res.update({
+            "bbox": bbox, "bw": bw, "bh": bh, "touches": touches, "density": density,
+            "n_colors": len(dominant),
+            "main_lab": tuple(merged[0][0]),
+            "silhouette": sil,
+            "crop": (int(minx * sx_), int(miny * sy_), int((maxx + 1) * sx_), int((maxy + 1) * sy_)),
+        })
+
+        # Composite: 3+ clearly different colours on a clean background. It may
+        # touch the left/right edge (items lined up), but not top AND bottom.
+        composite = (
+            len(dominant) >= 3
+            and bg_uniform >= 0.60
+            and 0.10 <= fg_ratio <= 0.85
+            and density >= 0.30
+            and not (touch_t and touch_b)
+            and bh < 0.95
+        )
+        if composite:
+            res.update({"kind": "COMPOSITE", "reason": "multi_color_shot"})
+            return res
+
+        single = (
+            bg_uniform >= 0.80
+            and touches <= 2
+            and 0.04 <= fg_ratio <= 0.80
+            and bbox <= 0.92
+            and density >= 0.30
+            and bw < 0.98 and bh < 0.98
+        )
+        if single:
+            res.update({"kind": "SINGLE", "reason": "full_product"})
+        else:
+            res["reason"] = "close_up_or_chart"
+        return res
+    except Exception as e:
+        res["reason"] = f"error:{e}"
+        return res
+
+
+def _grp_silhouette_iou(a, b) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    inter = sum(1 for x, y in zip(a, b) if x and y)
+    union = sum(1 for x, y in zip(a, b) if x or y)
+    return inter / float(union) if union else 0.0
+
+
+def group_single_photos_by_color(items):
+    """
+    items: list of dicts with 'content' and 'analysis' (SINGLE), in page order.
+    Returns one representative item per colour/item group (page order kept).
+    """
+    groups = []
+    for item in items:
+        a = item["analysis"]
+        for g in groups:
+            ref = g[0]["analysis"]
+            if (
+                _grp_de(a["main_lab"], ref["main_lab"]) < GROUP_SAME_COLOR_DE
+                and _grp_silhouette_iou(a["silhouette"], ref["silhouette"]) >= GROUP_SAME_SHAPE_IOU
+            ):
+                g.append(item)
+                break
+        else:
+            groups.append([item])
+    return [g[0] for g in groups]
+
+
+def compose_group_grid(items, output_path: Path) -> bool:
+    """Compose up to 9 product photos into a 3-column grid (max 3x3)."""
+    try:
+        tiles = []
+        for item in items[:GROUP_GRID_MAX]:
+            img = Image.open(io.BytesIO(item["content"])).convert("RGB")
+            crop = (item.get("analysis") or {}).get("crop")
+            if crop:
+                x0, y0, x1, y1 = crop
+                pad = int(max(x1 - x0, y1 - y0) * 0.08)
+                img = img.crop((max(0, x0 - pad), max(0, y0 - pad),
+                                min(img.width, x1 + pad), min(img.height, y1 + pad)))
+            tiles.append(img)
+        n = len(tiles)
+        if n < 2:
+            return False
+
+        if n <= 3:
+            cols = n
+        elif n == 4:
+            cols = 2
+        else:
+            cols = GROUP_GRID_COLS
+        rows = (n + cols - 1) // cols
+        cell, gap = GROUP_GRID_CELL, GROUP_GRID_GAP
+        canvas = Image.new(
+            "RGB",
+            (cols * cell + (cols + 1) * gap, rows * cell + (rows + 1) * gap),
+            "white",
+        )
+        for i, tile in enumerate(tiles):
+            tile.thumbnail((cell, cell), Image.LANCZOS)
+            col, row = i % cols, i // cols
+            x0 = gap + col * (cell + gap) + (cell - tile.width) // 2
+            y0 = gap + row * (cell + gap) + (cell - tile.height) // 2
+            canvas.paste(tile, (x0, y0))
+
+        buf = io.BytesIO()
+        canvas.save(buf, "JPEG", quality=90, subsampling=0)
+        return normalize_and_save_img(buf.getvalue(), output_path)
+    except Exception as e:
+        print(f"[GROUP GRID ERROR] {e}")
+        return False
+
+
+def upload_drive_fresh(local_path: Path, filename: str) -> bool:
+    """
+    Replace a Drive image by deleting the old file and creating a new one.
+    Overwriting content in place (files.update) makes Apps Script's getBlob()
+    fail right afterwards with "server error ... reading from storage. INTERNAL".
+    """
+    try:
+        service = get_drive()
+        safe_name = filename.replace("'", "\\'")
+        res = service.files().list(
+            q=f"'{DRIVE_FOLDER_ID}' in parents and name = '{safe_name}' and trashed=false",
+            fields="files(id)", pageSize=20,
+            supportsAllDrives=True, includeItemsFromAllDrives=True,
+        ).execute()
+        for f in res.get("files", []):
+            try:
+                service.files().delete(fileId=f["id"], supportsAllDrives=True).execute()
+                print(f"[Drive Deleted old] {filename} ({f['id']})")
+            except Exception as e:
+                print(f"[Drive delete WARN] {filename}: {e} -> fallback to in-place update")
+                return upload_drive(local_path, filename)
+    except Exception as e:
+        print(f"[Drive fresh-upload lookup WARN] {filename}: {e}")
+    return upload_drive(local_path, filename)
+
+
+GROUP_AI_MIN_FULL = 0.50      # below: AI says close-up/logo/tag -> reject
+GROUP_AI_RESCUE_FULL = 0.85   # above: AI may rescue a non-studio photo when nothing else exists
+
+try:
+    from ai_selector import classify_full_vs_detail as _ai_full_vs_detail
+except Exception as _e:
+    _ai_full_vs_detail = None
+    print(f"[GROUP AI WARN] full-vs-detail check unavailable: {_e}")
+
+
+def _group_ai(content: bytes):
+    if _ai_full_vs_detail is None:
+        return None
+    try:
+        return _ai_full_vs_detail(content)
+    except Exception as e:
+        print(f"[GROUP AI WARN] {e}")
+        return None
+
+
+def classify_group_photo(content: bytes) -> dict:
+    """Geometry first (fast), then OpenCLIP vetoes close-ups that look like products."""
+    a = analyze_group_photo(content)
+    if a.get("kind") in ("SINGLE", "COMPOSITE"):
+        r = _group_ai(content)
+        if r is not None:
+            a["ai_p_full"] = r["p_full"]
+            a["ai_top"] = r["top_prompt"]
+            if r["p_full"] < GROUP_AI_MIN_FULL:
+                a["kind"] = "DETAIL"
+                a["reason"] = f"ai_close_up({r['top_prompt']})"
+    return a
+
+
+def select_group_image(contents, filename: str, label: str):
+    """
+    contents: list of image bytes in page/album order.
+    Returns (ok, reason). Saves + uploads <filename> on success.
+    """
+    analysed = []
+    for idx, content in enumerate(contents):
+        a = classify_group_photo(content)
+        analysed.append({"content": content, "analysis": a, "order": idx})
+        ai_txt = f" ai={a['ai_p_full']:.2f}" if "ai_p_full" in a else ""
+        print(
+            f"[{label} GROUP CLASSIFY] #{idx + 1} kind={a.get('kind')} reason={a.get('reason')}{ai_txt} "
+            f"colors={a.get('n_colors')} lab={tuple(round(v) for v in a.get('main_lab', (0, 0, 0)))}"
+        )
+
+    path = TEMP_DIR / filename
+    composites = [x for x in analysed if x["analysis"]["kind"] == "COMPOSITE"]
+    for item in composites:
+        if normalize_and_save_img(item["content"], path) and upload_drive_fresh(path, filename):
+            print(f"[{label} GROUP] existing composite #{item['order'] + 1} -> {filename}")
+            return True, "existing_composite"
+
+    singles = [x for x in analysed if x["analysis"]["kind"] == "SINGLE"]
+    if not singles:
+        # No studio-style photo (e.g. garment on a hanger in a dark room):
+        # let a confident AI verdict pick complete-product photos instead.
+        for x in analysed:
+            a = x["analysis"]
+            if a.get("main_lab") is None or not a.get("silhouette"):
+                continue
+            if str(a.get("reason", "")).startswith("ai_close_up"):
+                continue
+            r = _group_ai(x["content"])
+            if r is not None and r["p_full"] >= GROUP_AI_RESCUE_FULL:
+                a["kind"], a["reason"], a["ai_p_full"] = "SINGLE", "ai_rescue", r["p_full"]
+                singles.append(x)
+                print(f"[{label} GROUP AI RESCUE] #{x['order'] + 1} ai={r['p_full']:.2f} ({r['top_prompt']})")
+    reps = group_single_photos_by_color(singles)
+    print(f"[{label} GROUP] singles={len(singles)} colour_groups={len(reps)} "
+          f"-> use {min(len(reps), GROUP_GRID_MAX)}")
+
+    if len(reps) >= 2:
+        if compose_group_grid(reps, path) and upload_drive_fresh(path, filename):
+            return True, f"color_grid_{min(len(reps), GROUP_GRID_MAX)}"
+
+    if reps:
+        if normalize_and_save_img(reps[0]["content"], path) and upload_drive_fresh(path, filename):
+            return True, "single_color_product"
+
+    return False, "no_product_photo"
+
+
+# ---------- tangma2088.com ----------
+def _tangma_quote_url(url: str, encoding: str = "utf-8") -> str:
+    from urllib.parse import quote, urlsplit, urlunsplit
+    parts = urlsplit(url)
+    path = quote(parts.path.encode(encoding, errors="ignore"), safe="/%:@&=+$,;~-._")
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+TANGMA_FETCH_WORKERS = 3
+TANGMA_TIMEOUT = (20, 40)          # (connect incl. TLS handshake, read)
+TANGMA_LINK_BUDGET_SEC = 150       # max time spent downloading one product page
+_TANGMA_SESSION = None
+_TANGMA_SESSION_LOCK = threading.Lock()
+
+
+def _tangma_session():
+    """One keep-alive session: the server is slow at TLS handshakes, so reuse connections."""
+    global _TANGMA_SESSION
+    with _TANGMA_SESSION_LOCK:
+        if _TANGMA_SESSION is None:
+            from requests.adapters import HTTPAdapter
+            sess = requests.Session()
+            sess.headers.update({
+                "User-Agent": HEADERS["User-Agent"],
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            })
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=TANGMA_FETCH_WORKERS + 1, max_retries=0)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _TANGMA_SESSION = sess
+        return _TANGMA_SESSION
+
+
+def _tangma_get(url: str, referer: str = "", attempts: int = 2):
+    """Returns (response or None, status) where status is 'ok', an HTTP code, or 'error'."""
+    headers = {"Referer": referer} if referer else {}
+    last, status = None, "error"
+    for attempt in range(1, attempts + 1):
+        try:
+            r = _tangma_session().get(url, headers=headers, timeout=TANGMA_TIMEOUT)
+            if r.status_code == 200 and r.content:
+                return r, "ok"
+            last, status = f"HTTP {r.status_code}", r.status_code
+            if r.status_code == 404:
+                break
+        except Exception as e:
+            last, status = f"{type(e).__name__}", "error"
+        if attempt < attempts:
+            time.sleep(1.5 * attempt)
+    print(f"[TANGMA GET FAIL] {url[:120]} -> {last} (attempts={attempts})")
+    return None, status
+
+
+def _tangma_collect_image_urls(url: str):
+    import html as _html
+    r, _ = _tangma_get(url, attempts=3)
+    if r is None:
+        return []
+    text = r.content.decode("gb18030", errors="ignore")
+    urls = []
+    for m in re.finditer(r'<img\b[^>]*>', text, flags=re.I):
+        tag = m.group(0)
+        src = ""
+        for attr in ("data-original", "data-src", "src"):
+            am = re.search(attr + r'\s*=\s*"([^"]+)"', tag, flags=re.I)
+            if am and "/upfile/product/" in am.group(1):
+                src = am.group(1)
+                break
+        if not src:
+            continue
+        full = urljoin(url, _html.unescape(src).strip())
+        if full not in urls:
+            urls.append(full)
+    print(f"[TANGMA] product images on page: {len(urls)}")
+    return urls[:TANGMA_MAX_IMAGES]
+
+
+def _tangma_fetch_image(img_url: str, referer: str, attempts: int = 1):
+    r, status = _tangma_get(_tangma_quote_url(img_url, "utf-8"), referer=referer, attempts=attempts)
+    if r is None and status == 404:
+        # Only a 404 suggests the server wants GBK-encoded file names; never on timeouts.
+        r, status = _tangma_get(_tangma_quote_url(img_url, "gb18030"), referer=referer, attempts=1)
+    if r is None:
+        return None
+    try:
+        Image.open(io.BytesIO(r.content)).verify()
+        return r.content
+    except Exception:
+        print(f"[TANGMA BAD IMAGE] {img_url[:120]}")
+        return None
+
+
+def download_tangma_product(url: str, filename: str):
+    """
+    Download product photos in page order (product shots first, close-ups last),
+    3 at a time on a keep-alive session. Stops once 3 close-ups in a row follow the
+    product shots, retries failures afterwards, and respects a per-link time budget.
+    Returns (ok, complete). complete=False means some photo before the close-ups
+    could not be downloaded, so the result is not cached as final.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = time.time()
+    img_urls = _tangma_collect_image_urls(url)
+    if not img_urls:
+        return False, False
+
+    got, kinds, failed = {}, {}, []
+    stop_at = len(img_urls)
+    budget_cut = False           # first pass ended by the clock, not by close-ups
+    i = 0
+    while i < len(img_urls):
+        if time.time() - started > TANGMA_LINK_BUDGET_SEC:
+            print(f"[TANGMA] time budget reached during first pass; {len(img_urls) - i} images not tried")
+            stop_at = i
+            budget_cut = True
+            break
+        batch = list(range(i, min(i + TANGMA_FETCH_WORKERS, len(img_urls))))
+        with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+            results = list(ex.map(lambda k: _tangma_fetch_image(img_urls[k], url, attempts=1), batch))
+        for k, content in zip(batch, results):
+            if content:
+                got[k] = content
+                kinds[k] = classify_group_photo(content).get("kind")
+            else:
+                failed.append(k)
+        i = batch[-1] + 1
+
+        done = sorted(kinds)
+        if any(kinds[k] == "COMPOSITE" for k in done):
+            # Composite photo wins by rule: nothing else is needed.
+            print("[TANGMA] composite photo found -> stop downloading")
+            failed, stop_at = [], i
+            break
+        has_product = any(kinds[k] in ("SINGLE", "COMPOSITE") for k in done)
+        if has_product and len(done) >= 3 and all(kinds[k] == "DETAIL" for k in done[-3:]):
+            stop_at = i
+            print(f"[TANGMA] close-ups reached at #{done[-3] + 1}; skip remaining {len(img_urls) - i} images")
+            break
+
+    # Retry failures (earliest first: those are the likely product shots).
+    still_failed = []
+    detail_seen = [k for k in kinds if kinds[k] == "DETAIL"]
+    first_detail_before_retry = min(detail_seen) if detail_seen else stop_at
+    for k in sorted(failed):
+        if k > first_detail_before_retry:
+            still_failed.append(k)   # sits among close-ups: not needed
+            continue
+        if time.time() - started > TANGMA_LINK_BUDGET_SEC:
+            still_failed.append(k)
+            continue
+        content = _tangma_fetch_image(img_urls[k], url, attempts=2)
+        if content:
+            got[k] = content
+            kinds[k] = classify_group_photo(content).get("kind")
+            print(f"[TANGMA RETRY OK] #{k + 1}")
+            if kinds[k] == "COMPOSITE":
+                print("[TANGMA] composite photo found on retry -> stop retrying")
+                still_failed = []
+                break
+        else:
+            still_failed.append(k)
+
+    # Failures after the first close-up do not matter for the product image,
+    # and nothing matters once a composite photo is in hand.
+    first_detail = min([k for k in kinds if kinds[k] == "DETAIL"] or [stop_at])
+    missing_products = [k for k in still_failed if k < first_detail]
+    has_composite = any(v == "COMPOSITE" for v in kinds.values())
+    # Images never tried because of the budget may hold more colours, unless the
+    # close-ups were already reached before the cut.
+    untried_products = budget_cut and not any(v == "DETAIL" for v in kinds.values())
+    complete = has_composite or (not missing_products and not untried_products)
+    print(
+        f"[TANGMA] downloaded {len(got)}/{len(img_urls)} in {time.time() - started:.0f}s; "
+        f"failed={[k + 1 for k in still_failed]} complete={complete}"
+    )
+    if not got:
+        return False, False
+
+    contents = [got[k] for k in sorted(got)]
+    ok, reason = select_group_image(contents, filename, "TANGMA")
+    print(f"[TANGMA RESULT] ok={ok} reason={reason}")
+    return ok, complete
+
+
+# ---------- X / Twitter posts ----------
+# x.com serves the ACCOUNT AVATAR as og:image to logged-out clients, so the generic
+# metadata flow saved the House of Heat logo. The public embed endpoint (the one the
+# official tweet-embed widget uses) returns the post's real photos.
+X_HOST_TERMS = ("x.com", "twitter.com")
+X_SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result"
+X_MAX_PHOTOS = 9
+
+
+def is_x_status_url(url: str) -> bool:
+    return bool(_x_status_id(url))
+
+
+def _x_status_id(url: str) -> str:
+    try:
+        parts = urlparse(url)
+        host = parts.netloc.lower().split(":")[0]
+        if not any(host == h or host.endswith("." + h) for h in X_HOST_TERMS):
+            return ""
+        m = re.search(r"/status(?:es)?/(\d{5,25})", parts.path)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def _x_syndication_token(tweet_id: str) -> str:
+    """Same token as the embed widget: ((id / 1e15) * PI).toString(36) without 0s and '.'."""
+    import math
+    value = (int(tweet_id) / 1e15) * math.pi
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    radix = 36
+    # Port of V8 DoubleToRadixCString (shortest digits that round-trip).
+    integer = math.floor(value)
+    fraction = value - integer
+    delta = max(0.5 * (math.nextafter(value, math.inf) - value), math.nextafter(0.0, 1.0))
+    frac_digits = []
+    if fraction >= delta:
+        while True:
+            fraction *= radix
+            delta *= radix
+            digit = int(fraction)
+            frac_digits.append(digit)
+            fraction -= digit
+            if fraction > 0.5 or (fraction == 0.5 and (digit & 1)):
+                if fraction + delta > 1:
+                    # round up with carry
+                    while True:
+                        if not frac_digits:
+                            integer += 1
+                            break
+                        last = frac_digits.pop()
+                        if last + 1 < radix:
+                            frac_digits.append(last + 1)
+                            break
+                    break
+            if fraction < delta:
+                break
+    int_part = ""
+    integer = int(integer)
+    while integer:
+        int_part = chars[integer % radix] + int_part
+        integer //= radix
+    s = (int_part or "0") + ("." + "".join(chars[d] for d in frac_digits) if frac_digits else "")
+    return re.sub(r"(0+|\.)", "", s)
+
+
+def _x_http_get(url: str, params=None, timeout=(10, 25)):
+    return requests.get(url, params=params, headers={"User-Agent": HEADERS["User-Agent"]}, timeout=timeout)
+
+
+def _x_media_urls_from_tweet(data: dict):
+    """Photos (or video posters) of the post; falls back to the quoted post, then the link card."""
+    def from_media(d):
+        out = []
+        for m in (d or {}).get("mediaDetails") or []:
+            u = m.get("media_url_https") or m.get("media_url")
+            if u and m.get("type") in ("photo", "video", "animated_gif") and u not in out:
+                out.append(u)
+        if not out:
+            for p in (d or {}).get("photos") or []:
+                if p.get("url") and p["url"] not in out:
+                    out.append(p["url"])
+        if not out and (d or {}).get("video", {}).get("poster"):
+            out.append(d["video"]["poster"])
+        return out
+
+    urls = from_media(data)
+    if not urls:
+        urls = from_media(data.get("quoted_tweet"))
+    if not urls:
+        bv = ((data.get("card") or {}).get("binding_values") or {})
+        for key in ("photo_image_full_size_large", "thumbnail_image_large", "summary_photo_image_large",
+                    "photo_image_full_size", "thumbnail_image"):
+            u = ((bv.get(key) or {}).get("image_value") or {}).get("url")
+            if u:
+                urls.append(u)
+                break
+    return [u for u in urls if "profile_images" not in u][:X_MAX_PHOTOS]
+
+
+def _x_large(url: str) -> str:
+    if "pbs.twimg.com/media/" in url and "name=" not in url:
+        return url + ("&" if "?" in url else "?") + "name=large"
+    return url
+
+
+def fetch_x_post_photos(url: str):
+    """Returns (list of image bytes in post order, number of photos in the post)."""
+    tid = _x_status_id(url)
+    if not tid:
+        return [], 0
+    data = None
+    for attempt in range(1, 4):
+        try:
+            r = _x_http_get(X_SYNDICATION_URL, params={"id": tid, "token": _x_syndication_token(tid), "lang": "en"})
+            if r.status_code == 200:
+                data = r.json()
+                break
+            print(f"[X] embed API HTTP {r.status_code} for {tid}")
+            if r.status_code in (400, 404):
+                break
+        except Exception as e:
+            print(f"[X] embed API error {tid}: {type(e).__name__}")
+        time.sleep(1.0 * attempt)
+    if not data:
+        return [], 0
+
+    media = _x_media_urls_from_tweet(data)
+    print(f"[X] post {tid}: {len(media)} photo(s)")
+    contents = []
+    for u in media:
+        content = None
+        for candidate in (_x_large(u), u):
+            try:
+                r = _x_http_get(candidate)
+                if r.status_code == 200 and r.content:
+                    Image.open(io.BytesIO(r.content)).verify()
+                    content = r.content
+                    break
+            except Exception as e:
+                print(f"[X] photo fetch failed {candidate[:90]}: {type(e).__name__}")
+        if content:
+            contents.append(content)
+    return contents, len(media)
+
+
+def compose_photo_layout(contents, output_path: Path) -> bool:
+    """
+    Keep each photo's aspect ratio, like the post shows them:
+    1 -> as is, 2-3 -> one row, 4 -> 2x2, 5-9 -> rows of 3.
+    """
+    try:
+        imgs = [Image.open(io.BytesIO(c)).convert("RGB") for c in contents[:X_MAX_PHOTOS]]
+        if not imgs:
+            return False
+        n = len(imgs)
+        if n == 1:
+            buf = io.BytesIO()
+            imgs[0].save(buf, "JPEG", quality=92)
+            return normalize_and_save_img(buf.getvalue(), output_path)
+        per_row = n if n <= 3 else (2 if n == 4 else 3)
+        rows = [imgs[i:i + per_row] for i in range(0, n, per_row)]
+        gap, row_h = 8, 600
+        row_imgs = []
+        for row in rows:
+            scaled = [im.resize((max(1, int(im.width * row_h / im.height)), row_h), Image.LANCZOS) for im in row]
+            w = sum(s.width for s in scaled) + gap * (len(scaled) - 1)
+            canvas = Image.new("RGB", (w, row_h), "white")
+            x = 0
+            for s in scaled:
+                canvas.paste(s, (x, 0))
+                x += s.width + gap
+            row_imgs.append(canvas)
+        width = max(r.width for r in row_imgs)
+        row_imgs = [r if r.width == width else r.resize((width, int(r.height * width / r.width)), Image.LANCZOS)
+                    for r in row_imgs]
+        height = sum(r.height for r in row_imgs) + gap * (len(row_imgs) - 1)
+        out = Image.new("RGB", (width, height), "white")
+        y = 0
+        for r in row_imgs:
+            out.paste(r, (0, y))
+            y += r.height + gap
+        buf = io.BytesIO()
+        out.save(buf, "JPEG", quality=92)
+        return normalize_and_save_img(buf.getvalue(), output_path)
+    except Exception as e:
+        print(f"[X LAYOUT ERROR] {e}")
+        return False
+
+
+def download_x_post(url: str, filename: str):
+    """Returns (ok, complete)."""
+    contents, total = fetch_x_post_photos(url)
+    if not contents:
+        print("[X] no photo could be downloaded")
+        return False, False
+    path = TEMP_DIR / filename
+    ok = compose_photo_layout(contents, path) and upload_drive_fresh(path, filename)
+    print(f"[X RESULT] ok={ok} photos={len(contents)}/{total}")
+    return ok, len(contents) == total
+
+
+def _group_policy_done(url: str) -> bool:
+    try:
+        entry = load_image_cache().get(normalize_cache_url(url))
+        return isinstance(entry, dict) and entry.get("policy") == GROUP_POLICY_TAG
+    except Exception:
+        return False
+
+
+def _mark_group_policy_done(url: str):
+    try:
+        cache = load_image_cache()
+        key = normalize_cache_url(url)
+        entry = cache.get(key)
+        if isinstance(entry, dict):
+            entry["policy"] = GROUP_POLICY_TAG
+            save_image_cache(cache)
+    except Exception as e:
+        print(f"[GROUP POLICY CACHE WARN] {e}")
+
+
+_process_before_group_v70 = process
+
+
+def process(url: str, password: str = "") -> bool:
+    try:
+        if is_tangma_url(url):
+            print("[MODE] TANGMA (multi-color group image)")
+            # Images made by the old single-image flow are rebuilt once.
+            if _group_policy_done(url) and check_drive_cached_image(url):
+                return True
+            filename = f"{md5_text(url)}.jpg"
+            ok, complete = download_tangma_product(url, filename)
+            if ok:
+                remember_image_cache(url, filename)
+                if complete:
+                    _mark_group_policy_done(url)
+                else:
+                    print("[TANGMA] some product photos failed to download; will rebuild on next run")
+                return True
+            print("[TANGMA] group flow failed -> old flow")
+        if is_x_status_url(url):
+            print("[MODE] X POST (photos of the post)")
+            if _group_policy_done(url) and check_drive_cached_image(url):
+                return True
+            filename = f"{md5_text(url)}.jpg"
+            ok, complete = download_x_post(url, filename)
+            if ok:
+                remember_image_cache(url, filename)
+                if complete:
+                    _mark_group_policy_done(url)
+                return True
+            # The generic flow would save the account avatar (logo) -> report failure instead.
+            print("[X] could not get the post photos; not falling back to og:image (account logo)")
+            return False
+        return _process_before_group_v70(url, password)
+    except Exception as e:
+        print(f"[GROUP V7.0 PROCESS WRAPPER ERROR] {url} -> {e}")
+        return False
+
+
+# Yupoo: replace "top-6 distinct FULL images" with "one image per colour, max 9 (3x3)".
+def _yupoo_v4_pick_distinct(items, limit=GROUP_GRID_MAX):
+    ordered = sorted(items, key=lambda x: int(x.get("record", {}).get("order", 9999)))
+    singles = []
+    for item in ordered:
+        a = classify_group_photo(item["content"])
+        # Items are already FULL per the Yupoo classifier, so lifestyle backgrounds
+        # that analyze_group_photo calls DETAIL are still accepted for colour grouping.
+        if str(a.get("reason", "")).startswith("ai_close_up"):
+            continue
+        if a.get("main_lab") is not None and a.get("silhouette"):
+            singles.append({**item, "analysis": a})
+    reps = group_single_photos_by_color(singles)
+    print(f"[YUPOO GROUP] full={len(items)} usable={len(singles)} colour_groups={len(reps)}")
+    return reps[:limit]
+
+
+def compose_variant_grid(contents, output_path: Path) -> bool:
+    items = [{"content": c, "analysis": analyze_group_photo(c)} for c in contents[:GROUP_GRID_MAX]]
+    return compose_group_grid(items, output_path)
+
+
+# ===== YUPOO V7.3: AI veto for size charts / tags / close-ups =====
+# A size chart (table with rows) has several "regions", so geometry called it a
+# COLLAGE and the existing-collage rule (highest priority) saved it instead of the
+# model photos. The full-vs-detail AI separates them cleanly (chart p_full=0.00,
+# model / real collage photos 0.99-1.00), so it now has the last word.
+_yupoo_v4_classify_before_v73 = _yupoo_v4_classify
+
+
+def _yupoo_ai_says_not_product(content: bytes):
+    """Returns the AI result when it says close-up / size chart / tag / logo, else None."""
+    ai = _group_ai(content or b"")
+    if ai is not None and float(ai.get("p_full", 1.0)) < GROUP_AI_MIN_FULL:
+        return ai
+    return None
+
+
+def _yupoo_v4_classify(item: dict) -> str:
+    image_class = _yupoo_v4_classify_before_v73(item)
+    if image_class in ("COLLAGE", "FULL", "INTACT"):
+        ai = _yupoo_ai_says_not_product(item.get("content"))
+        if ai is not None:
+            print(f"[YUPOO V7.3 AI VETO] order={item.get('record', {}).get('order')} {image_class} -> DETAIL "
+                  f"(p_full={float(ai.get('p_full', 0)):.2f} {ai.get('top_prompt')})")
+            return "DETAIL"
+    return image_class
+
+
+_yupoo_v68_ai_rescue_eligible_before_v73 = _yupoo_v68_ai_rescue_eligible
+
+
+def _yupoo_v68_ai_rescue_eligible(item: dict) -> bool:
+    if not _yupoo_v68_ai_rescue_eligible_before_v73(item):
+        return False
+    return _yupoo_ai_says_not_product(item.get("content")) is None
+
+
+# Model / lifestyle albums: one photo per garment colour (named by AI), page order.
+PERSON_PROMPT = "a person wearing a complete outfit"
+PERSON_ALBUM_MIN_SHARE = 0.5
+
+try:
+    from ai_selector import classify_garment_color as _ai_garment_color
+except Exception as _e:
+    _ai_garment_color = None
+    print(f"[YUPOO COLOR AI WARN] garment colour naming unavailable: {_e}")
+
+
+def _garment_color_name(content: bytes):
+    if _ai_garment_color is None:
+        return None
+    try:
+        res = _ai_garment_color(content)
+        return None if res is None else res.get("color")
+    except Exception as e:
+        print(f"[YUPOO COLOR AI ERROR] {e}")
+        return None
+
+
+def _is_person_photo(content: bytes) -> bool:
+    ai = _group_ai(content or b"")
+    return bool(ai) and ai.get("top_prompt") == PERSON_PROMPT
+
+
+def group_person_photos_by_color(items):
+    """
+    First photo of each AI-named garment colour, in album order. Returns None when
+    the colour AI is unavailable so the caller keeps the geometric grouping.
+    """
+    reps, seen = [], set()
+    for item in items:
+        name = _garment_color_name(item["content"])
+        if name is None:
+            return None
+        if name not in seen:
+            seen.add(name)
+            reps.append({**item, "color_name": name})
+    return reps
+
+
+_yupoo_v4_pick_distinct_before_v73 = _yupoo_v4_pick_distinct
+
+
+def _yupoo_v4_pick_distinct(items, limit=GROUP_GRID_MAX):
+    ordered = sorted(items, key=lambda x: int(x.get("record", {}).get("order", 9999)))
+    usable = [x for x in ordered if _yupoo_ai_says_not_product(x["content"]) is None]
+    persons = sum(1 for x in usable if _is_person_photo(x["content"]))
+    if usable and persons / len(usable) >= PERSON_ALBUM_MIN_SHARE:
+        reps = group_person_photos_by_color(usable)
+        if reps is not None:
+            print(f"[YUPOO GROUP] model photos={persons}/{len(usable)} -> colours "
+                  f"{[r['color_name'] for r in reps]}")
+            return reps[:limit]
+    return _yupoo_v4_pick_distinct_before_v73(items, limit)
+
+
+# ===== SHOPIFY STORE PRODUCT V7.2 (dopekicksworld /products/) =====
+# dopekicksworld moved to Shopify (/products/<handle>). The store-domain browser
+# fallback then saved the BIGGEST photo on the page (sole / heel / hand-held shots),
+# so the supplier could not tell which shoe it was. The store's featured image is
+# always the clean side view with the product code, so:
+#   1) read the product JSON (/products/<handle>.js), images in store order
+#   2) take the featured image if AI agrees it is a side view
+#   3) otherwise the best side view among the first few photos
+#   4) never fall back to the browser "biggest image" flow
+SHOPIFY_HOST_TERMS = ("dopekicksworld.com",)
+SHOPIFY_POLICY_TAG = "shopify_v72_featured"  # bump = rebuild cached images once
+SHOPIFY_MAX_CHECK = 6          # photos inspected when the featured one is not a side view
+SHOPIFY_SIDE_MIN = 0.60        # featured photo accepted at/above this p_side
+SHOPIFY_THUMB_WIDTH = 600      # size used for the AI check
+SHOPIFY_IMAGE_WIDTH = 1080     # size saved to Drive
+SHOPIFY_RETRIES = 2            # retries for network errors / 5xx (not for 429)
+SHOPIFY_MIN_INTERVAL = 1.5     # seconds between requests to the same shop host
+SHOPIFY_BROWSER_MODE_SEC = 600 # after a 429, use Chrome directly for this shop for this long
+SHOPIFY_BLOCK_COOLDOWN = 300   # after Chrome + manual verify also failed, skip that shop (fail fast)
+SHOPIFY_ALLOW_VISIBLE_VERIFY = True   # open a Chrome window so the user can verify
+SHOPIFY_MANUAL_WAIT_SEC = 300  # how long the verify window waits
+SHOPIFY_CHROME_PROFILE_DIR = Path("shopify_chrome_profile")
+
+_shopify_last_request = {}
+_shopify_blocked_until = {}
+_shopify_browser_until = {}
+
+
+def _shopify_host_blocked(host: str) -> bool:
+    left = _shopify_blocked_until.get(host, 0.0) - time.time()
+    if left > 0:
+        print(f"[SHOPIFY] {host} is rate limiting this IP; skipping for {int(left)}s more - rerun this row later")
+        return True
+    return False
+
+try:
+    from ai_selector import classify_shoe_view as _ai_shoe_view
+except Exception as _e:
+    _ai_shoe_view = None
+    print(f"[SHOPIFY AI WARN] shoe-view check unavailable: {_e}")
+
+
+def _host_matches(host: str, terms) -> bool:
+    host = (host or "").lower().split(":")[0]
+    return any(host == t or host.endswith("." + t) for t in terms)
+
+
+def _shopify_handle(url: str) -> str:
+    try:
+        parsed = urlparse(url or "")
+        if not _host_matches(parsed.netloc, SHOPIFY_HOST_TERMS):
+            return ""
+        m = re.search(r"/products/([^/?#.]+)", parsed.path)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def is_shopify_product_url(url: str) -> bool:
+    return bool(_shopify_handle(url))
+
+
+def _shopify_http_get(url: str, timeout=(15, 30)):
+    return requests.get(url, headers={"User-Agent": HEADERS["User-Agent"], "Accept": "application/json,*/*"},
+                        timeout=timeout)
+
+
+def _shopify_pace(host: str):
+    wait = SHOPIFY_MIN_INTERVAL - (time.time() - _shopify_last_request.get(host, 0.0))
+    if wait > 0:
+        time.sleep(wait)
+    _shopify_last_request[host] = time.time()
+
+
+def _shopify_browser_mode(host: str) -> bool:
+    return _shopify_browser_until.get(host, 0.0) > time.time()
+
+
+def _shopify_fetch_product_requests(url: str, handle: str, host: str):
+    """Returns (product|None, status): ok / not_found / bad_json / rate_limited / error."""
+    api = f"https://{host}/products/{handle}.js"
+    for attempt in range(SHOPIFY_RETRIES + 1):
+        if attempt:
+            time.sleep(2.0 * attempt)
+        _shopify_pace(host)
+        try:
+            r = _shopify_http_get(api)
+        except Exception as e:
+            print(f"[SHOPIFY] product JSON error {handle}: {type(e).__name__}")
+            continue
+        if r.status_code == 200:
+            try:
+                return r.json(), "ok"
+            except Exception:
+                print(f"[SHOPIFY] product JSON not JSON for {handle}")
+                return None, "bad_json"
+        if r.status_code == 404:
+            print(f"[SHOPIFY] product not found: {handle}")
+            return None, "not_found"
+        if r.status_code == 429:
+            return None, "rate_limited"
+        print(f"[SHOPIFY] product JSON HTTP {r.status_code} ({attempt + 1}/{SHOPIFY_RETRIES + 1})")
+    return None, "error"
+
+
+_SHOPIFY_FETCH_JS = r"""
+async (path) => {
+  try {
+    const r = await fetch(path, {headers: {'Accept': 'application/json'}, credentials: 'same-origin'});
+    return {status: r.status, text: await r.text()};
+  } catch (e) {
+    return {status: 0, text: String(e)};
+  }
+}
+"""
+
+
+def _shopify_open_browser(headless: bool):
+    """Installed Google Chrome with its own profile (keeps the verify cookies between runs)."""
+    from playwright.sync_api import sync_playwright
+    p = sync_playwright().start()
+    common = dict(
+        headless=headless,
+        viewport={"width": 1280, "height": 900},
+        args=["--disable-blink-features=AutomationControlled"],
+        ignore_default_args=["--enable-automation"],
+    )
+    try:
+        SHOPIFY_CHROME_PROFILE_DIR.mkdir(exist_ok=True)
+        try:
+            return p, p.chromium.launch_persistent_context(
+                user_data_dir=str(SHOPIFY_CHROME_PROFILE_DIR), channel="chrome", **common)
+        except Exception as e:
+            print(f"[SHOPIFY CHROME UNAVAILABLE] {e} -> Playwright Chromium")
+            return p, p.chromium.launch_persistent_context(
+                user_data_dir=str(SHOPIFY_CHROME_PROFILE_DIR), **common)
+    except Exception:
+        try:
+            p.stop()
+        except Exception:
+            pass
+        raise
+
+
+def _shopify_json_in_page(page, handle: str):
+    """Product JSON fetched by the page itself (same cookies as the verified browser)."""
+    try:
+        res = page.evaluate(_SHOPIFY_FETCH_JS, f"/products/{handle}.js") or {}
+    except Exception as e:
+        return None, f"eval_error:{type(e).__name__}"
+    status = int(res.get("status") or 0)
+    if status == 200:
+        try:
+            return json.loads(res.get("text") or ""), "ok"
+        except Exception:
+            return None, "bad_json"
+    if status == 404:
+        return None, "not_found"
+    return None, f"http_{status}"
+
+
+def _shopify_browser_attempt(url: str, handle: str, headless: bool):
+    """
+    Open the product page in Chrome and read the product JSON from inside the page.
+    Visible mode: wait (up to SHOPIFY_MANUAL_WAIT_SEC) while the user verifies; the
+    runner keeps checking and continues by itself as soon as the shop answers.
+    Returns (product|None, reason).
+    """
+    p = context = None
+    mode = "HEADLESS" if headless else "VISIBLE"
+    try:
+        p, context = _shopify_open_browser(headless)
+        page = context.pages[0] if context.pages else context.new_page()
+        print(f"[SHOPIFY CHROME {mode}] {url}")
+        status = None
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            status = resp.status if resp else None
+        except Exception as e:
+            print(f"[SHOPIFY CHROME {mode} GOTO WARN] {type(e).__name__}")
+        if status == 404:
+            return None, "not_found"
+
+        if headless:
+            product, why = _shopify_json_in_page(page, handle)
+            print(f"[SHOPIFY CHROME HEADLESS] {why}")
+            return product, why
+
+        deadline = time.time() + SHOPIFY_MANUAL_WAIT_SEC
+        last_reload = time.time()
+        announced = False
+        why = "timeout"
+        while time.time() < deadline:
+            if page.is_closed():
+                print("[SHOPIFY CHROME VISIBLE] window was closed")
+                return None, "window_closed"
+            product, why = _shopify_json_in_page(page, handle)
+            if product is not None or why in ("not_found", "bad_json"):
+                print(f"[SHOPIFY CHROME VISIBLE] {why}")
+                return product, why
+            if not announced:
+                print("=" * 70)
+                print(f"[SHOPIFY VERIFY] Chrome window is open for {urlparse(url).netloc}.")
+                print("[SHOPIFY VERIFY] If the shop shows a check / captcha, please complete it.")
+                print(f"[SHOPIFY VERIFY] The runner continues by itself (waits up to {SHOPIFY_MANUAL_WAIT_SEC}s).")
+                print("=" * 70)
+                announced = True
+            page.wait_for_timeout(5000)
+            # A plain rate-limit page never changes by itself: reload it now and then.
+            if why == "http_429" and time.time() - last_reload >= 30:
+                last_reload = time.time()
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60000)
+                except Exception:
+                    pass
+        return None, "timeout"
+    except Exception as e:
+        print(f"[SHOPIFY CHROME {mode} ERROR] {e}")
+        return None, "browser_error"
+    finally:
+        try:
+            if context is not None:
+                context.close()
+        except Exception:
+            pass
+        try:
+            if p is not None:
+                p.stop()
+        except Exception:
+            pass
+
+
+def fetch_shopify_product(url: str):
+    """
+    Product JSON from /products/<handle>.js, or None.
+    requests -> (429) Chrome headless -> Chrome window for the user to verify.
+    """
+    handle = _shopify_handle(url)
+    if not handle:
+        return None
+    host = urlparse(url).netloc.lower()
+    if _shopify_host_blocked(host):
+        return None
+
+    if not _shopify_browser_mode(host):
+        product, status = _shopify_fetch_product_requests(url, handle, host)
+        if product is not None:
+            return product
+        if status != "rate_limited":
+            # not_found / bad_json / server or network error: Chrome or verifying won't help.
+            return None
+        _shopify_browser_until[host] = time.time() + SHOPIFY_BROWSER_MODE_SEC
+        print(f"[SHOPIFY] {host} blocks bot requests (429) -> using Chrome for {SHOPIFY_BROWSER_MODE_SEC}s")
+
+    product, why = _shopify_browser_attempt(url, handle, headless=True)
+    if product is not None:
+        return product
+    if why in ("not_found", "bad_json"):
+        return None
+
+    if SHOPIFY_ALLOW_VISIBLE_VERIFY:
+        print("[SHOPIFY] headless Chrome blocked -> opening a Chrome window for you to verify")
+        product, why = _shopify_browser_attempt(url, handle, headless=False)
+        if product is not None:
+            return product
+        if why in ("not_found", "bad_json"):
+            return None
+
+    _shopify_blocked_until[host] = time.time() + SHOPIFY_BLOCK_COOLDOWN
+    print(f"[SHOPIFY] could not open {host} ({why}) -> pause it for {SHOPIFY_BLOCK_COOLDOWN}s")
+    return None
+
+
+def _shopify_abs(u: str) -> str:
+    u = (u or "").strip()
+    if u.startswith("//"):
+        return "https:" + u
+    return u
+
+
+def _shopify_sized(u: str, width: int) -> str:
+    """Shopify CDN resizes with ?width=N (keeps the ?v= cache key)."""
+    u = _shopify_abs(u)
+    if "cdn.shopify.com" not in u and "/cdn/shop/" not in u:
+        return u
+    u = re.sub(r"([?&])width=\d+&?", r"\1", u).rstrip("?&")
+    return u + ("&" if "?" in u else "?") + f"width={int(width)}"
+
+
+def shopify_image_urls(product: dict):
+    """Product photos in store order (featured first), de-duplicated."""
+    out = []
+
+    def add(u):
+        u = _shopify_abs(u)
+        if u and u.startswith("http") and u not in out:
+            out.append(u)
+
+    media = [m for m in (product or {}).get("media") or [] if isinstance(m, dict)]
+    media = [m for m in media if (m.get("media_type") or "image") == "image"]
+    if media:
+        add((product or {}).get("featured_image") or "")
+        for m in sorted(media, key=lambda m: int(m.get("position") or 9999)):
+            add(m.get("src") or (m.get("preview_image") or {}).get("src") or "")
+    else:
+        add((product or {}).get("featured_image") or "")
+        for im in (product or {}).get("images") or []:
+            add(im.get("src") if isinstance(im, dict) else im)
+    return out
+
+
+def _shopify_fetch_image(u: str, width: int):
+    try:
+        r = requests.get(_shopify_sized(u, width), headers={"User-Agent": HEADERS["User-Agent"]}, timeout=(15, 40))
+        if r.status_code == 200 and r.content:
+            Image.open(io.BytesIO(r.content)).verify()
+            return r.content
+        print(f"[SHOPIFY] image HTTP {r.status_code}: {u[:100]}")
+    except Exception as e:
+        print(f"[SHOPIFY] image fetch failed {u[:100]}: {type(e).__name__}")
+    return None
+
+
+def _shoe_side_score(content: bytes):
+    """p_side 0..1, or None when AI is unavailable."""
+    if _ai_shoe_view is None:
+        return None
+    try:
+        res = _ai_shoe_view(content)
+        return None if res is None else float(res.get("p_side", 0.0))
+    except Exception as e:
+        print(f"[SHOPIFY AI ERROR] {e}")
+        return None
+
+
+def select_shopify_image(image_urls):
+    """
+    Returns (index, reason). Featured photo wins unless AI says it is not a side view;
+    then the best side view among the first SHOPIFY_MAX_CHECK photos (earliest on ties).
+    """
+    if not image_urls:
+        return None, "no_images"
+    scores = []
+    for i, u in enumerate(image_urls[:SHOPIFY_MAX_CHECK]):
+        thumb = _shopify_fetch_image(u, SHOPIFY_THUMB_WIDTH)
+        if thumb is None:
+            scores.append(None)
+            continue
+        s = _shoe_side_score(thumb)
+        if s is None:
+            # AI unavailable: the store's own order is the best signal.
+            return i, "ai_unavailable_first_photo"
+        print(f"[SHOPIFY AI] photo #{i + 1} p_side={s:.2f}")
+        scores.append(s)
+        if i == 0 and s >= SHOPIFY_SIDE_MIN:
+            return 0, f"featured_side_view({s:.2f})"
+    valid = [(s, i) for i, s in enumerate(scores) if s is not None]
+    if not valid:
+        return None, "images_unreachable"
+    best = max(s for s, _ in valid)
+    idx = min(i for s, i in valid if s >= best - 0.05)
+    return idx, f"best_side_view(#{idx + 1},{scores[idx]:.2f})"
+
+
+def download_shopify_product(url: str, filename: str) -> bool:
+    product = fetch_shopify_product(url)
+    if not product:
+        return False
+    urls = shopify_image_urls(product)
+    print(f"[SHOPIFY] {product.get('title', '')[:70]} | {len(urls)} photo(s)")
+    idx, reason = select_shopify_image(urls)
+    if idx is None:
+        print(f"[SHOPIFY] no usable photo ({reason})")
+        return False
+    content = _shopify_fetch_image(urls[idx], SHOPIFY_IMAGE_WIDTH)
+    if content is None:
+        return False
+    path = TEMP_DIR / filename
+    ok = normalize_and_save_img(content, path) and upload_drive_fresh(path, filename)
+    print(f"[SHOPIFY RESULT] ok={ok} photo=#{idx + 1} reason={reason}")
+    return ok
+
+
+def download_shopify_og_image(url: str, filename: str) -> bool:
+    """Fallback: og:image of the product page (Shopify sets it to the featured photo)."""
+    try:
+        host = urlparse(url).netloc.lower()
+        if _shopify_host_blocked(host):
+            return False
+        if _shopify_browser_mode(host):
+            print("[SHOPIFY OG] shop blocks bot requests right now -> skip og:image request")
+            return False
+        _shopify_pace(host)
+        r = requests.get(url, headers={**HEADERS, "Accept": "text/html,*/*"}, timeout=(15, 30))
+        if r.status_code != 200:
+            print(f"[SHOPIFY OG] page HTTP {r.status_code}")
+            return False
+        og = [c for c in extract_metadata_image_urls_from_html(r.text, r.url) if c["source"] == "og:image"]
+        if not og:
+            print("[SHOPIFY OG] no og:image on the page")
+            return False
+        content = _shopify_fetch_image(og[0]["src"], SHOPIFY_IMAGE_WIDTH)
+        if content is None:
+            return False
+        path = TEMP_DIR / filename
+        return normalize_and_save_img(content, path) and upload_drive_fresh(path, filename)
+    except Exception as e:
+        print(f"[SHOPIFY OG ERROR] {e}")
+        return False
+
+
+def _policy_done(url: str, tag: str) -> bool:
+    try:
+        entry = load_image_cache().get(normalize_cache_url(url))
+        return isinstance(entry, dict) and entry.get("policy") == tag
+    except Exception:
+        return False
+
+
+def _mark_policy_done(url: str, tag: str):
+    try:
+        cache = load_image_cache()
+        entry = cache.get(normalize_cache_url(url))
+        if isinstance(entry, dict):
+            entry["policy"] = tag
+            save_image_cache(cache)
+    except Exception as e:
+        print(f"[POLICY CACHE WARN] {e}")
+
+
+_process_before_shopify_v72 = process
+
+
+def process(url: str, password: str = "") -> bool:
+    try:
+        if is_shopify_product_url(url):
+            print("[MODE] SHOPIFY PRODUCT (featured side-view photo)")
+            # Images saved by the old browser flow (sole/heel shots) are rebuilt once.
+            if _policy_done(url, SHOPIFY_POLICY_TAG) and check_drive_cached_image(url):
+                return True
+            filename = f"{md5_text(url)}.jpg"
+            if download_shopify_product(url, filename):
+                remember_image_cache(url, filename)
+                _mark_policy_done(url, SHOPIFY_POLICY_TAG)
+                return True
+            # og:image on Shopify is the featured photo -> still the right picture.
+            print("[SHOPIFY] product JSON unavailable -> og:image of the page")
+            if download_shopify_og_image(url, filename):
+                remember_image_cache(url, filename)
+                _mark_policy_done(url, SHOPIFY_POLICY_TAG)
+                return True
+            # The browser fallback picks the biggest photo (sole/heel) -> report failure instead.
+            print("[SHOPIFY] failed (site rate limit?) - run this row again later")
+            return False
+        return _process_before_shopify_v72(url, password)
+    except Exception as e:
+        print(f"[SHOPIFY V7.2 PROCESS WRAPPER ERROR] {url} -> {e}")
+        return False
+
+
+# ===== RUN PROGRESS + /status (for the Sheet's Auto Retry) =====
+# The Sheet's Auto Retry asks "is Python still downloading?" so it keeps inserting
+# images while the runner works and stops once the runner is done and nothing is
+# missing any more.
+_RUN_STATUS_LOCK = threading.Lock()
+RUN_STATUS = {
+    "running": False, "total": 0, "done": 0, "ok": 0, "fail": 0,
+    "current_row": None, "current_url": "", "started_at": None, "finished_at": None,
+    "last_summary": None,
+}
+_run_status_rows = {}
+
+
+def _run_status_update(**kw):
+    with _RUN_STATUS_LOCK:
+        RUN_STATUS.update(kw)
+
+
+def run_status_snapshot() -> dict:
+    with _RUN_STATUS_LOCK:
+        snap = dict(RUN_STATUS)
+    snap["busy"] = RUNNER_BUSY_LOCK.locked() or snap["running"]
+    snap["now"] = time.time()
+    return snap
+
+
+_run_jobs_before_status = run_jobs
+
+
+def run_jobs(jobs):
+    jobs = list(jobs or [])
+    _run_status_rows.clear()
+    for j in jobs:
+        _run_status_rows.setdefault(j.get("url"), j.get("row"))
+    _run_status_update(running=True, total=len(jobs), done=0, ok=0, fail=0, current_row=None,
+                       current_url="", started_at=time.time(), finished_at=None)
+    summary = None
+    try:
+        summary = _run_jobs_before_status(jobs)
+        return summary
+    finally:
+        last = None
+        if isinstance(summary, dict):
+            last = {k: summary.get(k) for k in ("ok", "fail", "total") if k in summary}
+        _run_status_update(running=False, current_row=None, current_url="",
+                           finished_at=time.time(), last_summary=last)
+
+
+_process_before_status = process
+
+
+def process(url: str, password: str = ""):
+    tracking = RUN_STATUS["running"]
+    if tracking:
+        _run_status_update(current_url=url, current_row=_run_status_rows.get(url))
+    result = False
+    try:
+        result = _process_before_status(url, password)
+        return result
+    finally:
+        if tracking:
+            with _RUN_STATUS_LOCK:
+                RUN_STATUS["done"] += 1
+                RUN_STATUS["ok" if result else "fail"] += 1
+
+
+@flask_app.route("/status", methods=["GET"])
+def api_status():
+    token = request.args.get("token") or request.headers.get("X-Runner-Token") or ""
+    if token != RUNNER_TOKEN:
+        return jsonify({"error": "invalid token"}), 403
+    return jsonify(run_status_snapshot()), 200
+
+
+# ===== DRIVE TRASH PURGE (permanent delete) =====
+# Images removed from the tool's Drive folder (by hand or by Apps Script after it
+# inserts them into the Sheet) go to the Drive trash and keep using storage for
+# 30 days. This permanently deletes trashed IMAGE files of DRIVE_FOLDER_ID only.
+DRIVE_PURGE_TRASH = True
+DRIVE_PURGE_INTERVAL_SEC = 15 * 60
+
+
+def purge_drive_folder_trash(service=None) -> int:
+    """Permanently delete trashed images of DRIVE_FOLDER_ID. Returns the number deleted."""
+    try:
+        service = service or get_drive()
+        q = f"'{DRIVE_FOLDER_ID}' in parents and trashed=true and mimeType contains 'image/'"
+        items, token = [], None
+        while True:
+            res = service.files().list(
+                q=q, fields="nextPageToken,files(id,name,size)", pageSize=1000, pageToken=token,
+                supportsAllDrives=True, includeItemsFromAllDrives=True,
+            ).execute()
+            items.extend(res.get("files", []))
+            token = res.get("nextPageToken")
+            if not token:
+                break
+    except Exception as e:
+        print(f"[DRIVE PURGE] cannot list trash: {e}")
+        return 0
+    deleted, freed = 0, 0
+    for f in items:
+        try:
+            service.files().delete(fileId=f["id"], supportsAllDrives=True).execute()
+            deleted += 1
+            freed += int(f.get("size") or 0)
+        except Exception as e:
+            if "404" in str(e) or "not found" in str(e).lower():
+                deleted += 1          # already gone (emptied meanwhile) -> goal reached
+                continue
+            print(f"[DRIVE PURGE WARN] {f.get('name')}: {str(e)[:160]}")
+    if items:
+        print(f"[DRIVE PURGE] permanently deleted {deleted}/{len(items)} trashed image(s), freed {freed / 1e6:.1f} MB")
+    return deleted
+
+
+def start_drive_trash_purger():
+    """Purge now, then every DRIVE_PURGE_INTERVAL_SEC in a background thread."""
+    if not DRIVE_PURGE_TRASH:
+        return None
+
+    def loop():
+        while True:
+            try:
+                purge_drive_folder_trash()
+            except Exception as e:
+                print(f"[DRIVE PURGE ERROR] {e}")
+            time.sleep(DRIVE_PURGE_INTERVAL_SEC)
+
+    t = threading.Thread(target=loop, name="drive-trash-purger", daemon=True)
+    t.start()
+    return t
+
+
 # ================= START =================
 if __name__ == "__main__":
     print("🚀 Hybrid Runner Started")
@@ -8083,5 +9630,10 @@ if __name__ == "__main__":
         print("👤 PROFILE STATUS: chưa có profile saved")
     else:
         print(f"👤 PROFILE STATUS: age={age:.1f} days | fresh={profile_is_fresh()}")
+
+    if DRIVE_PURGE_TRASH:
+        print(f"🗑  DRIVE TRASH   : images trashed from the folder are deleted permanently "
+              f"(now + every {DRIVE_PURGE_INTERVAL_SEC // 60} min)")
+        start_drive_trash_purger()
 
     flask_app.run(host="127.0.0.1", port=PORT, debug=False)

@@ -280,6 +280,240 @@ def score_product_image_bytes(
         return None
 
 
+# =========================================================
+# FULL PRODUCT vs CLOSE-UP (zero-shot, per-prompt softmax)
+# =========================================================
+
+FULL_PRODUCT_PROMPTS = [
+    "a product photo of a complete pair of shorts",
+    "a product photo of complete pants",
+    "a product photo of a complete t-shirt",
+    "a product photo of a complete hoodie or jacket",
+    "a product photo of a complete garment laid flat",
+    "a complete garment on a hanger",
+    "a product photo of a complete shoe",
+    "a product photo of a complete bag",
+    "a product photo of a complete hat",
+    "several complete clothing items in different colors side by side",
+    "a person wearing a complete outfit",
+]
+
+CLOSE_UP_PROMPTS = [
+    "a close-up photo of a logo",
+    "a close-up of an embroidered patch",
+    "a close-up of a printed graphic on fabric",
+    "a close-up of fabric texture",
+    "a close-up of stitching or a seam",
+    "a close-up of a drawstring or waistband",
+    "a close-up of a pocket",
+    "a close-up of a zipper",
+    "a clothing tag or label",
+    "a hang tag",
+    "a size chart table",
+    "a shoe box or packaging",
+]
+
+_FVD_FEATURES = None
+_FVD_LOCK = threading.Lock()
+
+
+def _full_vs_detail_features():
+    global _FVD_FEATURES
+    if _FVD_FEATURES is not None:
+        return _FVD_FEATURES
+    if not _load_model():
+        return None
+    with _FVD_LOCK:
+        if _FVD_FEATURES is None:
+            tokens = _TOKENIZER(FULL_PRODUCT_PROMPTS + CLOSE_UP_PROMPTS).to(DEVICE)
+            with torch.inference_mode():
+                _FVD_FEATURES = _normalize_features(_MODEL.encode_text(tokens))
+    return _FVD_FEATURES
+
+
+@lru_cache(maxsize=1024)
+def _full_vs_detail_cached(image_hash: str, content: bytes) -> Optional[Dict[str, Any]]:
+    del image_hash
+    text_features = _full_vs_detail_features()
+    if text_features is None:
+        return None
+    try:
+        image = _prepare_image(content)
+        image_tensor = _PREPROCESS(image).unsqueeze(0).to(DEVICE)
+        with torch.inference_mode():
+            image_features = _normalize_features(_MODEL.encode_image(image_tensor))
+            probs = torch.softmax((image_features @ text_features.T).squeeze(0) * 100.0, dim=0)
+        n_full = len(FULL_PRODUCT_PROMPTS)
+        p_full = float(probs[:n_full].sum().item())
+        top = int(probs.argmax().item())
+        return {
+            "p_full": p_full,
+            "top_prompt": (FULL_PRODUCT_PROMPTS + CLOSE_UP_PROMPTS)[top],
+            "top_prob": float(probs[top].item()),
+            "device": DEVICE,
+        }
+    except Exception as e:
+        print(f"[AI FULL-vs-DETAIL ERROR] {e}")
+        return None
+
+
+def classify_full_vs_detail(content: bytes) -> Optional[Dict[str, Any]]:
+    """
+    Zero-shot check: is this a complete product photo or a close-up/tag/chart?
+
+    Returns {"p_full": 0..1, "top_prompt": str, ...}, or None if AI is unavailable.
+    """
+    if not content:
+        return None
+    try:
+        return _full_vs_detail_cached(_content_hash(content), content)
+    except Exception as e:
+        print(f"[AI FULL-vs-DETAIL ERROR] {e}")
+        return None
+
+
+# =========================================================
+# SHOE VIEW: side profile (identifies the model) vs sole/heel/top/close-up
+# =========================================================
+
+SHOE_SIDE_PROMPTS = [
+    "a side profile photo of a sneaker",
+    "a side view of a shoe on a white background",
+    "a pair of sneakers seen from the side",
+    "a three-quarter side view of a sneaker",
+]
+
+SHOE_OTHER_PROMPTS = [
+    "the sole of a shoe seen from below",
+    "the bottom outsole of a pair of sneakers",
+    "the back heels of a pair of shoes",
+    "two shoes seen from behind showing the heel tabs",
+    "a top-down view of shoes from above",
+    "the front toe of a pair of shoes",
+    "a close-up detail of a shoe",
+    "a shoe box",
+    "a size chart",
+    "a person wearing shoes",
+    "a hand holding shoes",
+]
+
+_SHOE_FEATURES = None
+_SHOE_LOCK = threading.Lock()
+
+
+def _shoe_view_features():
+    global _SHOE_FEATURES
+    if _SHOE_FEATURES is not None:
+        return _SHOE_FEATURES
+    if not _load_model():
+        return None
+    with _SHOE_LOCK:
+        if _SHOE_FEATURES is None:
+            tokens = _TOKENIZER(SHOE_SIDE_PROMPTS + SHOE_OTHER_PROMPTS).to(DEVICE)
+            with torch.inference_mode():
+                _SHOE_FEATURES = _normalize_features(_MODEL.encode_text(tokens))
+    return _SHOE_FEATURES
+
+
+@lru_cache(maxsize=1024)
+def _shoe_view_cached(image_hash: str, content: bytes) -> Optional[Dict[str, Any]]:
+    del image_hash
+    text_features = _shoe_view_features()
+    if text_features is None:
+        return None
+    try:
+        image = _prepare_image(content)
+        image_tensor = _PREPROCESS(image).unsqueeze(0).to(DEVICE)
+        with torch.inference_mode():
+            image_features = _normalize_features(_MODEL.encode_image(image_tensor))
+            probs = torch.softmax((image_features @ text_features.T).squeeze(0) * 100.0, dim=0)
+        prompts = SHOE_SIDE_PROMPTS + SHOE_OTHER_PROMPTS
+        top = int(probs.argmax().item())
+        return {
+            "p_side": float(probs[:len(SHOE_SIDE_PROMPTS)].sum().item()),
+            "top_prompt": prompts[top],
+            "top_prob": float(probs[top].item()),
+            "device": DEVICE,
+        }
+    except Exception as e:
+        print(f"[AI SHOE VIEW ERROR] {e}")
+        return None
+
+
+def classify_shoe_view(content: bytes) -> Optional[Dict[str, Any]]:
+    """
+    Zero-shot: does this photo show the shoe from the side (so the model is recognisable)?
+
+    Returns {"p_side": 0..1, "top_prompt": str, ...}, or None if AI is unavailable.
+    """
+    if not content:
+        return None
+    try:
+        return _shoe_view_cached(_content_hash(content), content)
+    except Exception as e:
+        print(f"[AI SHOE VIEW ERROR] {e}")
+        return None
+
+
+# =========================================================
+# GARMENT COLOUR NAME (model / lifestyle photos)
+# =========================================================
+# Pixel colour of a model photo is dominated by the room and the jeans; naming the
+# garment colour with CLIP is robust to pose, background and lighting.
+
+GARMENT_COLORS = [
+    "white", "black", "grey", "navy blue", "blue", "light blue", "red", "pink",
+    "green", "olive green", "yellow", "beige", "brown", "orange", "purple",
+]
+
+_COLOR_FEATURES = None
+_COLOR_LOCK = threading.Lock()
+
+
+def _garment_color_features():
+    global _COLOR_FEATURES
+    if _COLOR_FEATURES is not None:
+        return _COLOR_FEATURES
+    if not _load_model():
+        return None
+    with _COLOR_LOCK:
+        if _COLOR_FEATURES is None:
+            tokens = _TOKENIZER([f"a {c} garment" for c in GARMENT_COLORS]).to(DEVICE)
+            with torch.inference_mode():
+                _COLOR_FEATURES = _normalize_features(_MODEL.encode_text(tokens))
+    return _COLOR_FEATURES
+
+
+@lru_cache(maxsize=1024)
+def _garment_color_cached(image_hash: str, content: bytes) -> Optional[Dict[str, Any]]:
+    del image_hash
+    text_features = _garment_color_features()
+    if text_features is None:
+        return None
+    try:
+        image = _prepare_image(content)
+        image_tensor = _PREPROCESS(image).unsqueeze(0).to(DEVICE)
+        with torch.inference_mode():
+            image_features = _normalize_features(_MODEL.encode_image(image_tensor))
+            probs = torch.softmax((image_features @ text_features.T).squeeze(0) * 100.0, dim=0)
+        top = int(probs.argmax().item())
+        return {"color": GARMENT_COLORS[top], "prob": float(probs[top].item()), "device": DEVICE}
+    except Exception as e:
+        print(f"[AI GARMENT COLOR ERROR] {e}")
+        return None
+
+
+def classify_garment_color(content: bytes) -> Optional[Dict[str, Any]]:
+    """Zero-shot colour name of the main garment: {"color": "navy blue", "prob": 0.98} or None."""
+    if not content:
+        return None
+    try:
+        return _garment_color_cached(_content_hash(content), content)
+    except Exception as e:
+        print(f"[AI GARMENT COLOR ERROR] {e}")
+        return None
+
+
 def calculate_ai_score_adjustment(
     confidence: Optional[float],
 ) -> float:

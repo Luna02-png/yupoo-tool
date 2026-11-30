@@ -2,6 +2,7 @@
 token.json
 yupoo_profile/
 sneakernews_chrome_profile/
+shopify_chrome_profile/
 sneakernews_chromium_profile/
 temp_images/
 *.json
@@ -9,3 +10,6 @@ temp_images/
 __pycache__/
 *.pyc
 yupoo_runner_BACKUP.py
+edge_runner_profile/
+.pytest_cache/
+!tests/fixtures/**/*.json
