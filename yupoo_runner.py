@@ -9476,6 +9476,123 @@ def process(url: str, password: str = "") -> bool:
         return False
 
 
+# ===== META IMAGE V7.4: decode HTML entities, skip brand logos =====
+# hypebeast.com writes og:image HTML-encoded ("https&#x3A;&#x2F;&#x2F;..."). The URL was
+# used as-is, failed, and the next candidate was the brand-info logo (fixtures/brand/
+# Nike.jpeg), so the Sheet showed a Nike swoosh instead of the shoe.
+import html as _html_lib
+
+META_POLICY_TAG = "meta_v74"
+META_REBUILD_HOSTS = ("hypebeast.com",)   # cached images from these hosts are rebuilt once
+_BRAND_LOGO_URL_TERMS = ("/fixtures/brand/", "/brand-logo", "/brands/logo", "/logos/")
+
+
+def _clean_meta_image_url(u: str) -> str:
+    if not u:
+        return ""
+    u = _html_lib.unescape(str(u)).strip().strip('"').strip("'")
+    return u.replace("\\/", "/")
+
+
+_extract_metadata_image_urls_before_v74 = extract_metadata_image_urls_from_html
+
+
+def extract_metadata_image_urls_from_html(html: str, base_url: str = ""):
+    out = _extract_metadata_image_urls_before_v74(html, base_url)
+    for c in out:
+        low = c["src"].lower()
+        if any(t in low for t in _BRAND_LOGO_URL_TERMS) or ("/brand/" in low and "logo" in low):
+            c["score"] -= 800
+    out.sort(key=lambda x: x["score"], reverse=True)
+    return out
+
+
+def _meta_ai_rejects(content: bytes):
+    """AI result when the picture is a logo / close-up / chart (not a product), else None."""
+    ai = _group_ai(content)
+    if ai is not None and float(ai.get("p_full", 1.0)) < GROUP_AI_MIN_FULL:
+        return ai
+    return None
+
+
+def _fetch_candidate_image(img_url: str, referer_url: str):
+    try:
+        r = requests.get(img_url, headers={**HEADERS, "Referer": referer_url}, timeout=REQUEST_TIMEOUT)
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if r.status_code != 200 or "text/html" in ctype or not r.content:
+            print(f"[META V7.4 SKIP] HTTP {r.status_code} {ctype[:30]} {img_url[:120]}")
+            return None
+        Image.open(io.BytesIO(r.content)).verify()
+        if is_lock_placeholder_image(r.content):
+            print(f"[META V7.4 SKIP] placeholder {img_url[:120]}")
+            return None
+        return r.content
+    except Exception as e:
+        print(f"[META V7.4 SKIP] {type(e).__name__} {img_url[:120]}")
+        return None
+
+
+def download_metadata_image_from_html(url: str, filename: str) -> bool:
+    """
+    og:image / twitter:image / JSON-LD / embedded images, best first; candidates the AI
+    calls a logo or close-up are skipped instead of being saved.
+    """
+    try:
+        print(f"[META HTML] {url}")
+        headers = make_headers_for_url(url)
+        headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        r = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        print(f"[META HTML DEBUG] status={r.status_code} ctype={ctype} size={len(r.content)} final_url={r.url}")
+        if r.status_code != 200 or "text/html" not in ctype:
+            return False
+
+        candidates = extract_metadata_image_urls_from_html(r.text, r.url)
+        print(f"[META IMAGE CANDIDATES] {len(candidates)}")
+        for c in candidates[:20]:
+            print(f"[META TRY IMAGE] score={int(c['score'])} source={c['source']} url={c['src'][:180]}")
+            content = _fetch_candidate_image(c["src"], r.url)
+            if content is None:
+                continue
+            ai = _meta_ai_rejects(content)
+            if ai is not None:
+                print(f"[META V7.4 AI SKIP] {ai.get('top_prompt')} p_full={float(ai.get('p_full', 0)):.2f} {c['src'][:120]}")
+                continue
+            path = TEMP_DIR / filename
+            if normalize_and_save_img(content, path) and upload_drive(path, filename):
+                print(f"[META IMAGE OK] {filename}")
+                return True
+    except Exception as e:
+        print(f"[META IMAGE ERROR] {url} -> {e}")
+    return False
+
+
+def _meta_rebuild_host(url: str) -> bool:
+    try:
+        return _host_matches(urlparse(url or "").netloc, META_REBUILD_HOSTS)
+    except Exception:
+        return False
+
+
+_process_before_meta_v74 = process
+
+
+def process(url: str, password: str = ""):
+    try:
+        if _meta_rebuild_host(url) and not _policy_done(url, META_POLICY_TAG):
+            # Cached images of these pages may be the brand logo -> rebuild once.
+            print("[MODE] ARTICLE META V7.4 (rebuild once)")
+            filename = f"{md5_text(url)}.jpg"
+            if download_metadata_image_from_html(url, filename):
+                remember_image_cache(url, filename)
+                _mark_policy_done(url, META_POLICY_TAG)
+                return True
+        return _process_before_meta_v74(url, password)
+    except Exception as e:
+        print(f"[META V7.4 PROCESS WRAPPER ERROR] {url} -> {e}")
+        return False
+
+
 # ===== RUN PROGRESS + /status (for the Sheet's Auto Retry) =====
 # The Sheet's Auto Retry asks "is Python still downloading?" so it keeps inserting
 # images while the runner works and stops once the runner is done and nothing is
