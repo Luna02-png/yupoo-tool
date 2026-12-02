@@ -50,6 +50,10 @@ def env(yr, monkeypatch, tmp_path):
 
     monkeypatch.setattr(yr, "upload_drive", fake_upload)
     monkeypatch.setattr(yr, "upload_drive_fresh", fake_upload)
+    # Never touch the real Drive from tests (tests that need a Drive override this).
+    import sim
+    ns.default_drive = sim.FakeDrive()
+    monkeypatch.setattr(yr, "get_drive", lambda: ns.default_drive)
 
     def fake_ai(content):
         ns.ai_calls.append(content)

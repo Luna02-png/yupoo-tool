@@ -7,7 +7,7 @@ import sim
 
 
 @pytest.fixture
-def drive(yr, monkeypatch):
+def drive(yr, env, monkeypatch):
     d = sim.FakeDrive()
     monkeypatch.setattr(yr, "get_drive", lambda: d)
     return d

@@ -9482,8 +9482,8 @@ def process(url: str, password: str = "") -> bool:
 # Nike.jpeg), so the Sheet showed a Nike swoosh instead of the shoe.
 import html as _html_lib
 
-META_POLICY_TAG = "meta_v74"
-META_REBUILD_HOSTS = ("hypebeast.com",)   # cached images from these hosts are rebuilt once
+META_POLICY_TAG = "meta_v75"
+# Bump = every guarded link's cached image is re-checked once by AI.
 _BRAND_LOGO_URL_TERMS = ("/fixtures/brand/", "/brand-logo", "/brands/logo", "/logos/")
 
 
@@ -9567,29 +9567,203 @@ def download_metadata_image_from_html(url: str, filename: str) -> bool:
     return False
 
 
-def _meta_rebuild_host(url: str) -> bool:
+# ===== V7.5: AI guard on EVERY page-candidate download =====
+# SBD's og:image was a heel-tab close-up (AI p_full=0.01) while the article had clear
+# side views (p_full=1.00). All "try candidates from a page" loops (meta HTML, browser
+# meta, store pages, SneakerNews) now skip candidates the AI calls a logo / close-up /
+# chart, so the next (product) photo is used. Direct image links are not affected.
+def _save_candidate_bytes(content: bytes, filename: str, label: str) -> bool:
+    ai = _meta_ai_rejects(content)
+    if ai is not None:
+        print(f"[V7.5 AI SKIP] {label}: {ai.get('top_prompt')} p_full={float(ai.get('p_full', 0)):.2f}")
+        return False
+    path = TEMP_DIR / filename
+    return normalize_and_save_img(content, path) and upload_drive(path, filename)
+
+
+def download_image_url(img_url: str, referer_url: str, filename: str) -> bool:
+    print(f"[TRY DOWNLOAD] {img_url}")
+    content = _fetch_candidate_image(img_url, referer_url)
+    if content is None:
+        return False
+    return _save_candidate_bytes(content, filename, img_url[:120])
+
+
+def download_sneakernews_article_image(url: str, filename: str) -> bool:
     try:
-        return _host_matches(urlparse(url or "").netloc, META_REBUILD_HOSTS)
+        print(f"[SNEAKERNEWS HTML] {url}")
+        headers = make_headers_for_url(url)
+        headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        r = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+        print(f"[SNEAKERNEWS HTML DEBUG] status={r.status_code} size={len(r.content)}")
+        if r.status_code != 200:
+            return False
+        image_urls = extract_sneakernews_images_from_html(r.text)
+        print(f"[SNEAKERNEWS IMAGES FOUND] {len(image_urls)}")
+        for img_url in image_urls[:20]:
+            try:
+                ri = requests.get(img_url, headers=make_headers_for_url(img_url), timeout=REQUEST_TIMEOUT)
+                ctype = (ri.headers.get("Content-Type") or "").lower()
+                if ri.status_code != 200 or "text/html" in ctype or not ri.content:
+                    continue
+                Image.open(io.BytesIO(ri.content)).verify()
+            except Exception:
+                continue
+            if _save_candidate_bytes(ri.content, filename, img_url[:120]):
+                return True
+        print("[SNEAKERNEWS HTML IMAGE FAIL] no valid image downloaded")
+        return False
+    except Exception as e:
+        print(f"[SNEAKERNEWS HTML ERROR] {url} -> {e}")
+        return False
+
+
+_sn_save_bytes_before_v75 = _sn_save_bytes
+
+
+def _sn_save_bytes(body: bytes, filename: str, label: str) -> bool:
+    ai = _meta_ai_rejects(body or b"")
+    if ai is not None:
+        print(f"[V7.5 AI SKIP] {label}: {ai.get('top_prompt')} p_full={float(ai.get('p_full', 0)):.2f}")
+        return False
+    return _sn_save_bytes_before_v75(body, filename, label)
+
+
+# ----- cached article images: re-check once, keep good ones, rebuild bad ones -----
+def _cached_image_bytes(url: str):
+    names = get_cached_filenames_for_url(url)
+    for n in names:
+        p = TEMP_DIR / n
+        if p.exists():
+            try:
+                return p.read_bytes()
+            except Exception:
+                pass
+    try:
+        service = get_drive()
+        for n in names:
+            fid = find_drive_file(service, n)
+            if fid:
+                return service.files().get_media(fileId=fid, supportsAllDrives=True).execute()
+    except Exception as e:
+        print(f"[V7.5 CACHE READ WARN] {e}")
+    return None
+
+
+def _cached_image_verdict(url: str) -> str:
+    """'good' (keep), 'bad' (logo/close-up -> rebuild) or 'none' (nothing cached to judge)."""
+    if not get_cached_filenames_for_url(url):
+        return "none"
+    content = _cached_image_bytes(url)
+    if not content:
+        return "none"
+    return "bad" if _meta_ai_rejects(content) is not None else "good"
+
+
+_SKIP_CACHE_FOR = set()
+_check_drive_cached_image_before_v75 = check_drive_cached_image
+
+
+def check_drive_cached_image(url: str) -> bool:
+    """While a bad cached image is being replaced, act as if nothing is cached.
+    The old file stays on Drive until the new download overwrites it."""
+    if normalize_cache_url(url) in _SKIP_CACHE_FOR:
+        return False
+    return _check_drive_cached_image_before_v75(url)
+
+
+# ----- ONE RULE FOR ALL GENERIC FLOWS: guard at the Drive upload -----
+# Every flow ends with upload_drive(). For links without a dedicated selector (articles,
+# store pages, generic pages, SneakerNews, StockX, browser fallbacks, screenshots...) a
+# picture the AI calls a logo / close-up / tag / size chart is NOT uploaded: the download
+# step reports failure, so that flow moves on to its next candidate or fallback.
+# Dedicated selectors (Yupoo, tangma, X, Shopify) and direct image links are untouched.
+_IMG_GUARD = threading.local()
+
+
+def _image_guard_active() -> bool:
+    return bool(getattr(_IMG_GUARD, "active", False))
+
+
+def _image_guard_applies(url: str) -> bool:
+    try:
+        if not url or "http" not in url:
+            return False
+        if is_yupoo(url) or is_tangma_url(url) or is_x_status_url(url) or is_shopify_product_url(url):
+            return False
+        return not is_direct_image_url(url)
     except Exception:
         return False
+
+
+def _image_guard_rejects(local_path) -> bool:
+    if not _image_guard_active():
+        return False
+    try:
+        content = Path(local_path).read_bytes()
+    except Exception:
+        return False
+    ai = _meta_ai_rejects(content)
+    if ai is not None:
+        print(f"[IMAGE GUARD] not uploading {Path(local_path).name}: {ai.get('top_prompt')} "
+              f"p_full={float(ai.get('p_full', 0)):.2f} -> try next candidate")
+        return True
+    return False
+
+
+_upload_drive_before_guard = upload_drive
+_upload_drive_fresh_before_guard = upload_drive_fresh
+
+
+def upload_drive(local_path, filename: str) -> bool:
+    if _image_guard_rejects(local_path):
+        return False
+    return _upload_drive_before_guard(local_path, filename)
+
+
+def upload_drive_fresh(local_path, filename: str) -> bool:
+    # Check BEFORE the old Drive file is deleted.
+    if _image_guard_rejects(local_path):
+        return False
+    return _upload_drive_fresh_before_guard(local_path, filename)
 
 
 _process_before_meta_v74 = process
 
 
 def process(url: str, password: str = ""):
+    if not _image_guard_applies(url):
+        return _process_before_meta_v74(url, password)
+    was_active = _image_guard_active()
+    _IMG_GUARD.active = True
     try:
-        if _meta_rebuild_host(url) and not _policy_done(url, META_POLICY_TAG):
-            # Cached images of these pages may be the brand logo -> rebuild once.
-            print("[MODE] ARTICLE META V7.4 (rebuild once)")
-            filename = f"{md5_text(url)}.jpg"
-            if download_metadata_image_from_html(url, filename):
-                remember_image_cache(url, filename)
+        return _process_guarded(url, password)
+    finally:
+        _IMG_GUARD.active = was_active
+
+
+def _process_guarded(url: str, password: str = ""):
+    try:
+        if not _policy_done(url, META_POLICY_TAG):
+            verdict = _cached_image_verdict(url)
+            if verdict == "good" and check_drive_cached_image(url):
+                print("[V7.5 CACHE OK] cached article image is a product photo -> keep")
                 _mark_policy_done(url, META_POLICY_TAG)
                 return True
+            key = normalize_cache_url(url)
+            if verdict == "bad":
+                print("[V7.5 CACHE BAD] cached image is a logo / close-up -> download again")
+                _SKIP_CACHE_FOR.add(key)
+            try:
+                ok = _process_before_meta_v74(url, password)
+            finally:
+                _SKIP_CACHE_FOR.discard(key)
+            if ok:
+                _mark_policy_done(url, META_POLICY_TAG)
+            return ok
         return _process_before_meta_v74(url, password)
     except Exception as e:
-        print(f"[META V7.4 PROCESS WRAPPER ERROR] {url} -> {e}")
+        print(f"[META V7.5 PROCESS WRAPPER ERROR] {url} -> {e}")
         return False
 
 
@@ -9665,6 +9839,134 @@ def api_status():
     if token != RUNNER_TOKEN:
         return jsonify({"error": "invalid token"}), 403
     return jsonify(run_status_snapshot()), 200
+
+
+# ===== V7.6: style-code links + "the Sheet can always find the file" =====
+# Rows like ".../victor-solomon-nike-blue-trophies/#IR2074-400" point at ONE colourway in
+# a multi-shoe article. Before: the cache key dropped "#IR2074-400", so the row hit the
+# article's cache entry, Python said OK, but no file md5(<row url>).jpg existed and the
+# Sheet showed "Không insert được URL".
+_STYLE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{3,30}$")
+
+
+def _style_code_from_url(url: str) -> str:
+    try:
+        frag = urlparse(url or "").fragment.strip()
+    except Exception:
+        return ""
+    if frag and _STYLE_CODE_RE.match(frag) and re.search(r"\d", frag) and re.search(r"[A-Za-z]", frag):
+        return frag.lower()
+    return ""
+
+
+_normalize_cache_url_before_v76 = normalize_cache_url
+
+
+def normalize_cache_url(url: str) -> str:
+    base = _normalize_cache_url_before_v76(url)
+    code = _style_code_from_url(url)
+    return f"{base}#{code}" if code else base
+
+
+def _job_style_code() -> str:
+    return _style_code_from_url(getattr(_IMG_GUARD, "job_url", "") or "")
+
+
+def _style_code_boost(src: str) -> float:
+    code = _job_style_code()
+    if not code or not src:
+        return 0.0
+    name = src.lower().split("?", 1)[0].rsplit("/", 1)[-1]
+    if code not in name:
+        return 0.0
+    boost = 5000.0
+    if not re.search(r"-\d{2,4}x\d{2,4}\.[a-z]+$", name):
+        boost += 200.0                        # original, not a WordPress thumbnail
+    if re.search(re.escape(code) + r"\.[a-z]+$", name):
+        boost += 100.0                        # main photo of that code
+    return boost
+
+
+_extract_metadata_image_urls_before_v76 = extract_metadata_image_urls_from_html
+
+
+def extract_metadata_image_urls_from_html(html: str, base_url: str = ""):
+    out = _extract_metadata_image_urls_before_v76(html, base_url)
+    if _job_style_code():
+        for c in out:
+            c["score"] += _style_code_boost(c["src"])
+        out.sort(key=lambda x: x["score"], reverse=True)
+    return out
+
+
+_score_browser_image_url_before_v76 = _score_browser_image_url
+
+
+def _score_browser_image_url(u, source, width, height):
+    score = _score_browser_image_url_before_v76(u, source, width, height)
+    if score <= -999000:
+        return score
+    return score + _style_code_boost(u)
+
+
+def _expected_sheet_filename(url: str):
+    """File name the Sheet's Apps Script looks for (non-Yupoo: md5 of the cell URL)."""
+    if not url or is_yupoo(url):
+        return None
+    return f"{md5_text(url)}.jpg"
+
+
+def ensure_sheet_file(url: str) -> bool:
+    """
+    After a successful run, make sure Drive has the exact file the Sheet will look for.
+    When the image was stored under another name (shared cache entry, trailing '/',
+    style-code row...), copy it to the expected name.
+    """
+    name = _expected_sheet_filename(url)
+    if not name:
+        return True
+    try:
+        service = get_drive()
+        if find_drive_file(service, name):
+            return True
+        for other in get_cached_filenames_for_url(url):
+            if other == name:
+                continue
+            local = TEMP_DIR / other
+            if local.exists():
+                target = TEMP_DIR / name
+                shutil.copyfile(local, target)
+                if _upload_drive_before_guard(target, name):
+                    remember_image_cache(url, name)
+                    print(f"[SHEET FILE] {other} -> {name} (uploaded copy)")
+                    return True
+            fid = find_drive_file(service, other)
+            if fid:
+                service.files().copy(
+                    fileId=fid, body={"name": name, "parents": [DRIVE_FOLDER_ID]}, supportsAllDrives=True
+                ).execute()
+                remember_image_cache(url, name)
+                print(f"[SHEET FILE] {other} -> {name} (Drive copy)")
+                return True
+        print(f"[SHEET FILE WARN] Drive has no {name} for {url} - the Sheet will not find this image")
+    except Exception as e:
+        print(f"[SHEET FILE WARN] {name}: {e}")
+    return False
+
+
+_process_before_v76 = process
+
+
+def process(url: str, password: str = ""):
+    prev_job = getattr(_IMG_GUARD, "job_url", None)
+    _IMG_GUARD.job_url = url
+    try:
+        ok = _process_before_v76(url, password)
+    finally:
+        _IMG_GUARD.job_url = prev_job
+    if ok:
+        ensure_sheet_file(url)
+    return ok
 
 
 # ===== DRIVE TRASH PURGE (permanent delete) =====
