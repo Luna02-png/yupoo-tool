@@ -8,7 +8,7 @@ TANGMA = "https://tangma2088.com/product_374383_0.html?path=0_1580_57358_428880_
 
 
 @pytest.fixture
-def drive(yr, monkeypatch):
+def drive(yr, env, monkeypatch):
     d = sim.FakeDrive()
     monkeypatch.setattr(yr, "get_drive", lambda: d)
     return d

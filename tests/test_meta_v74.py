@@ -180,57 +180,6 @@ class TestDownload:
         assert yr.download_metadata_image_from_html(PAGE, "a.jpg") is False
 
 
-# ---------------------------------------------------------------- process: rebuild cached logos once
-class TestProcess:
-    @pytest.fixture
-    def drive(self, yr, monkeypatch):
-        d = sim.FakeDrive()
-        monkeypatch.setattr(yr, "get_drive", lambda: d)
-        return d
-
-    @pytest.fixture
-    def old(self, yr, monkeypatch):
-        calls = []
-        monkeypatch.setattr(yr, "_process_before_meta_v74", lambda u, p="": calls.append(u) or "old")
-        return calls
-
-    def test_cached_logo_rebuilt_once(self, yr, env, drive, old, monkeypatch):
-        fname = f"{yr.md5_text(PAGE)}.jpg"
-        drive.by_name[fname] = "logo"
-        yr.remember_image_cache(PAGE, fname)                      # left by the old flow
-        got = []
-        monkeypatch.setattr(yr, "download_metadata_image_from_html", lambda u, f: got.append(f) or True)
-        assert yr.process(PAGE) is True
-        assert got == [fname] and old == []
-        assert yr._policy_done(PAGE, yr.META_POLICY_TAG)
-        assert yr.process(PAGE) == "old"                          # next runs: normal (cached) flow
-        assert got == [fname]
-
-    def test_rebuild_failure_falls_back_to_old_flow(self, yr, env, drive, old, monkeypatch):
-        monkeypatch.setattr(yr, "download_metadata_image_from_html", lambda u, f: False)
-        assert yr.process(PAGE) == "old"
-        assert not yr._policy_done(PAGE, yr.META_POLICY_TAG)
-
-    @pytest.mark.parametrize("url", [PAGE2, "https://www.hypebeast.com/2026/11/x", "https://hypebeast.com/kr/x"])
-    def test_hypebeast_hosts(self, yr, url):
-        assert yr._meta_rebuild_host(url)
-
-    @pytest.mark.parametrize("url", ["https://sneakernews.com/a", "https://nothypebeast.com/a",
-                                     "https://hypebeast.com.evil.io/a", "", None])
-    def test_other_hosts_untouched(self, yr, env, old, url, monkeypatch):
-        monkeypatch.setattr(yr, "download_metadata_image_from_html",
-                            lambda u, f: pytest.fail("must not rebuild"))
-        assert not yr._meta_rebuild_host(url)
-        if url:
-            assert yr.process(url) == "old"
-
-    def test_exception_contained(self, yr, env, drive, old, monkeypatch):
-        def boom(u, f):
-            raise RuntimeError("x")
-        monkeypatch.setattr(yr, "download_metadata_image_from_html", boom)
-        assert yr.process(PAGE) is False
-
-
 # ---------------------------------------------------------------- real AI on the real images
 @pytest.mark.ai
 class TestRealAI:

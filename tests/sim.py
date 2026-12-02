@@ -229,6 +229,17 @@ class FakeDrive:
             return {"id": fileId}
         return _Exec(run)
 
+    def copy(self, fileId=None, body=None, **kw):
+        def run():
+            if fileId not in self.by_name.values():
+                raise RuntimeError("404 File not found")
+            self._next += 1
+            fid = f"id{self._next}"
+            self.by_name[body["name"]] = fid
+            self.calls.append(("copy", fileId, body["name"]))
+            return {"id": fid}
+        return _Exec(run)
+
     def ops(self):
         return [c[0] for c in self.calls if c[0] != "list"]
 

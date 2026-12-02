@@ -263,7 +263,7 @@ class TestPhotoLayout:
 # ---------------------------------------------------------------- end to end + routing
 class TestDownloadAndProcess:
     @pytest.fixture
-    def drive(self, yr, monkeypatch):
+    def drive(self, yr, env, monkeypatch):
         d = sim.FakeDrive()
         monkeypatch.setattr(yr, "get_drive", lambda: d)
         return d
